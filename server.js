@@ -1,9 +1,12 @@
 // server.ts
 import express from "express";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { Readable } from "node:stream";
 
 // src/utils/archive.ts
@@ -941,6 +944,99 @@ async function createServer() {
       });
     }
   });
+  const execFileAsync = promisify(execFile);
+  let ytdlpCheckCache = null;
+  const YTDLP_CACHE_TTL_MS = 60 * 1e3;
+  const YTDLP_MAX_BYTES = 55 * 1024 * 1024;
+  const detectYtDlp = async () => {
+    if (ytdlpCheckCache && Date.now() - ytdlpCheckCache.checkedAt < YTDLP_CACHE_TTL_MS) {
+      return { available: ytdlpCheckCache.available, version: ytdlpCheckCache.version };
+    }
+    try {
+      const { stdout } = await execFileAsync("yt-dlp", ["--version"], {
+        timeout: 4e3,
+        windowsHide: true
+      });
+      const version = stdout.trim().slice(0, 40) || "unknown";
+      ytdlpCheckCache = { available: true, version, checkedAt: Date.now() };
+      return { available: true, version };
+    } catch {
+      ytdlpCheckCache = { available: false, checkedAt: Date.now() };
+      return { available: false };
+    }
+  };
+  const downloadWithYtDlp = async (params) => {
+    const safeVideoId = params.videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(params.videoId) ? params.videoId : "";
+    const cleanedQuery = [params.artist || "", params.title || ""].join(" ").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").replace(/^-+/, "").trim().slice(0, 180);
+    if (!safeVideoId && !cleanedQuery) {
+      throw new Error("Missing valid videoId or track query for yt-dlp.");
+    }
+    const target = safeVideoId ? `https://www.youtube.com/watch?v=${safeVideoId}` : `ytsearch1:${cleanedQuery}`;
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "gv-ytdlp-"));
+    try {
+      const outTemplate = path.join(tmpDir, "track.%(ext)s");
+      const args = [
+        "--no-config",
+        "--no-exec",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--max-filesize",
+        "55m",
+        "--format",
+        "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
+        "--output",
+        outTemplate,
+        "--",
+        target
+      ];
+      await execFileAsync("yt-dlp", args, {
+        timeout: 45e3,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true
+      });
+      const files = await fs.promises.readdir(tmpDir);
+      const audioFile = files.find((f) => !f.endsWith(".part") && !f.endsWith(".ytdl"));
+      if (!audioFile) {
+        throw new Error("yt-dlp did not produce an audio file.");
+      }
+      const fullPath = path.join(tmpDir, audioFile);
+      const stat = await fs.promises.stat(fullPath);
+      if (stat.size <= 0) {
+        throw new Error("yt-dlp returned an empty audio file.");
+      }
+      if (stat.size > YTDLP_MAX_BYTES) {
+        throw new Error("Audio track exceeds 55 MB size limit.");
+      }
+      const extRaw = path.extname(audioFile).replace(".", "").toLowerCase();
+      const fileExtension = ["m4a", "mp3", "webm", "ogg", "opus"].includes(extRaw) ? extRaw === "opus" ? "ogg" : extRaw : "m4a";
+      const mimeType = fileExtension === "m4a" ? "audio/mp4" : fileExtension === "mp3" ? "audio/mpeg" : fileExtension === "webm" ? "audio/webm" : "audio/ogg";
+      const buffer = await fs.promises.readFile(fullPath);
+      return { buffer, mimeType, fileExtension, title: params.title };
+    } catch (err) {
+      const stderrText = err && typeof err === "object" && "stderr" in err ? String(err.stderr || "") : "";
+      const combined = `${err instanceof Error ? err.message : ""} ${stderrText}`.toLowerCase();
+      if (combined.includes("sign in to confirm") || combined.includes("not a bot")) {
+        throw new Error(
+          "YouTube blocked yt-dlp on this server IP (bot verification required). Run GrooveVault locally with yt-dlp installed for full-song downloads."
+        );
+      }
+      throw new Error(
+        err instanceof Error ? `yt-dlp failed: ${err.message.split("\n")[0]}` : "yt-dlp failed."
+      );
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+      });
+    }
+  };
+  app.get("/api/ytdlp/status", async (_req, res) => {
+    const info = await detectYtDlp();
+    res.json({
+      available: info.available,
+      version: info.version,
+      reason: info.available ? "yt-dlp is installed on this server and will be used as a fallback when Piped fails." : "yt-dlp is not installed on this server."
+    });
+  });
   app.get("/api/piped/resolve", async (req, res) => {
     const videoId = typeof req.query.videoId === "string" ? req.query.videoId.trim() : "";
     const artist = typeof req.query.artist === "string" ? req.query.artist.trim().slice(0, 160) : "";
@@ -976,6 +1072,26 @@ async function createServer() {
         proxyUrl: `/api/piped/stream?${streamParams.toString()}`
       });
     } catch (err) {
+      const ytdlp = await detectYtDlp();
+      if (ytdlp.available && (videoId || artist || title)) {
+        const streamParams = new URLSearchParams({
+          failover: autoFailover ? "1" : "0",
+          engine: "ytdlp"
+        });
+        if (videoId) streamParams.set("videoId", videoId);
+        if (artist) streamParams.set("artist", artist);
+        if (title) streamParams.set("title", title);
+        res.json({
+          ok: true,
+          videoId: videoId || void 0,
+          instance: "yt-dlp (local server)",
+          mimeType: "audio/mp4",
+          fileExtension: "m4a",
+          quality: "Best Audio (yt-dlp)",
+          proxyUrl: `/api/piped/stream?${streamParams.toString()}`
+        });
+        return;
+      }
       res.status(502).json({
         ok: false,
         error: err instanceof Error ? err.message : "Unable to resolve full audio via Piped."
@@ -990,6 +1106,35 @@ async function createServer() {
     const preferredInstance = typeof req.query.instance === "string" && req.query.instance.trim() ? req.query.instance.trim() : DEFAULT_PIPED_INSTANCE_URL;
     const autoFailover = req.query.failover !== "0";
     const isDownload = req.query.download === "1";
+    const forceYtDlp = req.query.engine === "ytdlp";
+    const serveViaYtDlp = async (fallbackReason) => {
+      const ytdlp = await detectYtDlp();
+      if (!ytdlp.available) return false;
+      try {
+        const result = await downloadWithYtDlp({ videoId, artist, title });
+        res.setHeader("X-Piped-Extension", result.fileExtension);
+        res.setHeader("X-Piped-Quality", "Best Audio (yt-dlp)");
+        res.setHeader("X-Piped-Instance", "yt-dlp");
+        res.setHeader("Content-Type", result.mimeType);
+        res.setHeader("Content-Length", String(result.buffer.byteLength));
+        res.setHeader("Cache-Control", "no-store");
+        res.send(result.buffer);
+        return true;
+      } catch (ytErr) {
+        const ytMsg = ytErr instanceof Error ? ytErr.message : "yt-dlp failed.";
+        res.status(502).json({
+          error: fallbackReason ? `${fallbackReason} (${ytMsg})` : ytMsg
+        });
+        return true;
+      }
+    };
+    if (forceYtDlp) {
+      const handled = await serveViaYtDlp();
+      if (!handled) {
+        res.status(501).json({ error: "yt-dlp is not installed on this server." });
+      }
+      return;
+    }
     let resolved;
     try {
       resolved = await resolvePipedAudioStream({
@@ -1001,9 +1146,11 @@ async function createServer() {
         autoFailover
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : "Failed to resolve Piped audio stream."
-      });
+      const pipedMsg = err instanceof Error ? err.message : "Failed to resolve Piped audio stream.";
+      const handled = await serveViaYtDlp(pipedMsg);
+      if (!handled) {
+        res.status(502).json({ error: pipedMsg });
+      }
       return;
     }
     const fetchUpstreamAudio = async (streamUrl) => {
