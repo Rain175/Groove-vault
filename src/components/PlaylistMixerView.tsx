@@ -25,6 +25,11 @@ import type {
   SavedArchive,
   TrackItem,
 } from '../types/music';
+import {
+  safeReadJson,
+  searchCoversDirect,
+  searchTracksDirect,
+} from '../utils/apiClient';
 import { formatDuration, isSafeImageUrl, parseUploadedTrackName } from '../utils/archive';
 import { saveMixerAudioBlob } from '../utils/storage';
 import { AlbumCover } from './AlbumCover';
@@ -143,20 +148,34 @@ export function PlaylistMixerView({
     setHasSearchedSongs(true);
     try {
       const params = new URLSearchParams({ q: term });
+      const useCustomApi =
+        settings.apiSource === 'kadhan-custom' && Boolean(settings.customApiBaseUrl.trim());
       if (settings.apiSource === 'piped') {
         params.set('mode', 'piped');
         if (settings.pipedInstanceUrl.trim()) {
           params.set('instance', settings.pipedInstanceUrl.trim());
         }
         params.set('failover', settings.pipedAutoFailover ? '1' : '0');
-      } else if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
+      } else if (useCustomApi) {
         params.set('customBase', settings.customApiBaseUrl.trim());
       }
       const res = await fetch(`/api/search-tracks?${params.toString()}`);
-      const data = (await res.json()) as { tracks?: Array<TrackItem & { artworkUrl?: string }>; error?: string };
-      if (!res.ok) throw new Error(data.error || `Song search failed (${res.status}).`);
+      const parsed = await safeReadJson<{ tracks?: Array<TrackItem & { artworkUrl?: string }>; error?: string }>(res);
+      if (!parsed.isJson && !useCustomApi) {
+        const directTracks = await searchTracksDirect(term);
+        setSongResults(
+          directTracks.map((t) => ({
+            ...t,
+            mixKey: `web-${t.id}`,
+          })),
+        );
+        return;
+      }
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.error || `Song search failed (${res.status}).`);
+      }
       setSongResults(
-        (data.tracks || []).map((t) => ({
+        (parsed.data.tracks || []).map((t) => ({
           ...t,
           mixKey: `web-${t.id}`,
         })),
@@ -252,9 +271,16 @@ export function PlaylistMixerView({
     setHasSearchedCovers(true);
     try {
       const res = await fetch(`/api/search-covers?q=${encodeURIComponent(term)}`);
-      const data = (await res.json()) as { covers?: CoverSearchResult[]; error?: string };
-      if (!res.ok) throw new Error(data.error || `Cover search failed (${res.status}).`);
-      setCoverResults(data.covers || []);
+      const parsed = await safeReadJson<{ covers?: CoverSearchResult[]; error?: string }>(res);
+      if (!parsed.isJson) {
+        const directCovers = await searchCoversDirect(term);
+        setCoverResults(directCovers);
+        return;
+      }
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.error || `Cover search failed (${res.status}).`);
+      }
+      setCoverResults(parsed.data.covers || []);
     } catch (err) {
       setCoverResults([]);
       setCoverError(err instanceof Error ? err.message : 'Unable to search cover art.');
@@ -275,8 +301,8 @@ export function PlaylistMixerView({
     try {
       const res = await fetch(`/api/cover-proxy?url=${encodeURIComponent(check.normalized)}`);
       if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || `Image host returned HTTP ${res.status}.`);
+        const parsed = await safeReadJson<{ error?: string }>(res);
+        throw new Error(parsed.error || `Image host returned HTTP ${res.status}.`);
       }
       onUpdateDraft((prev) => ({
         ...prev,

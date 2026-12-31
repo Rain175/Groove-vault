@@ -14,6 +14,11 @@ import type {
   TrackItem,
 } from './types/music';
 import {
+  fetchOpenCatalogDiscographyDirect,
+  safeReadJson,
+  searchOpenCatalogDirect,
+} from './utils/apiClient';
+import {
   buildMixedAlbum,
   buildZipFileName,
   hasMultipleArtists,
@@ -152,15 +157,22 @@ export default function App() {
 
       try {
         const params = new URLSearchParams({ q: term });
-        if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
+        const useCustomApi =
+          settings.apiSource === 'kadhan-custom' && Boolean(settings.customApiBaseUrl.trim());
+        if (useCustomApi) {
           params.set('customBase', settings.customApiBaseUrl.trim());
         }
         const res = await fetch(`/api/search?${params.toString()}`);
-        const data = (await res.json()) as { artists?: ArtistSummary[]; error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || `Search failed (${res.status}).`);
+        const parsed = await safeReadJson<{ artists?: ArtistSummary[]; error?: string }>(res);
+        if (!parsed.isJson && !useCustomApi) {
+          const directArtists = await searchOpenCatalogDirect(term);
+          setSearchResults(directArtists);
+          return;
         }
-        setSearchResults(data.artists || []);
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || `Search failed (${res.status}).`);
+        }
+        setSearchResults(parsed.data.artists || []);
       } catch (err) {
         setSearchResults([]);
         setSearchError(err instanceof Error ? err.message : 'Unable to search catalog.');
@@ -179,20 +191,27 @@ export default function App() {
 
       try {
         const params = new URLSearchParams();
+        const useCustomApi =
+          settings.apiSource === 'kadhan-custom' && Boolean(settings.customApiBaseUrl.trim());
         if (settings.apiSource === 'piped') {
           params.set('mode', 'piped');
-        } else if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
+        } else if (useCustomApi) {
           params.set('customBase', settings.customApiBaseUrl.trim());
         }
         const qs = params.toString();
         const res = await fetch(
           `/api/artist/${encodeURIComponent(artist.id)}/discography${qs ? `?${qs}` : ''}`,
         );
-        const data = (await res.json()) as DiscographyData & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || `Could not load discography (${res.status}).`);
+        const parsed = await safeReadJson<DiscographyData & { error?: string }>(res);
+        if (!parsed.isJson && !useCustomApi) {
+          const directDiscography = await fetchOpenCatalogDiscographyDirect(artist.id);
+          setSelectedDiscography(directDiscography);
+          return;
         }
-        setSelectedDiscography(data);
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || `Could not load discography (${res.status}).`);
+        }
+        setSelectedDiscography(parsed.data);
       } catch (err) {
         setDiscographyError(
           err instanceof Error ? err.message : 'Failed to scrape artist discography.',

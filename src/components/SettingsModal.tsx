@@ -6,6 +6,7 @@ import type {
   FolderTemplate,
   PipedInstanceInfo,
 } from '../types/music';
+import { safeReadJson } from '../utils/apiClient';
 import { formatBytes, validateCustomApiUrl } from '../utils/archive';
 import { DEFAULT_PIPED_INSTANCES } from '../utils/piped';
 import { estimateStorageUsage } from '../utils/storage';
@@ -46,10 +47,10 @@ export function SettingsModal({
     setTestResult(null);
     void estimateStorageUsage().then(setStorageEst);
     void fetch('/api/piped/instances')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { instances?: PipedInstanceInfo[] } | null) => {
-        if (data?.instances && data.instances.length > 0) {
-          setPipedInstances(data.instances);
+      .then((res) => (res.ok ? safeReadJson<{ instances?: PipedInstanceInfo[] }>(res) : null))
+      .then((parsed) => {
+        if (parsed?.data?.instances && parsed.data.instances.length > 0) {
+          setPipedInstances(parsed.data.instances);
         }
       })
       .catch(() => {
@@ -83,10 +84,14 @@ export function SettingsModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ baseUrl: check.normalized }),
       });
-      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const parsed = await safeReadJson<{ ok?: boolean; message?: string; error?: string }>(res);
       setTestResult({
-        ok: Boolean(data.ok),
-        message: data.message || data.error || 'Endpoint test finished.',
+        ok: Boolean(parsed.data?.ok),
+        message:
+          parsed.data?.message ||
+          parsed.data?.error ||
+          parsed.error ||
+          'Endpoint test finished.',
       });
     } catch {
       setTestResult({ ok: false, message: 'Failed to reach server for endpoint test.' });

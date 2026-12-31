@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AppSettings, NowPlayingTrack } from '../types/music';
+import { safeReadJson } from '../utils/apiClient';
 import { formatDuration } from '../utils/archive';
 import { getMixerAudioBlob } from '../utils/storage';
 import { extractFileFromSavedArchive } from '../utils/zipDownloader';
@@ -127,21 +128,23 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
             const res = await fetch(`/api/piped/resolve?${params.toString()}`, {
               signal: controller.signal,
             });
-            const data = (await res.json()) as {
+            const parsed = await safeReadJson<{
               ok?: boolean;
               proxyUrl?: string;
               quality?: string;
               videoId?: string;
               error?: string;
-            };
-            if (!res.ok || !data.proxyUrl) {
-              throw new Error(data.error || `Piped resolve failed (${res.status}).`);
+            }>(res);
+            if (!parsed.ok || !parsed.data?.proxyUrl) {
+              throw new Error(parsed.error || `Piped resolve failed (${res.status}).`);
             }
             if (active) {
               setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');
-              setResolvedUrl(data.proxyUrl);
+              setResolvedUrl(parsed.data.proxyUrl);
               setStreamLabel(
-                data.quality ? `Full Audio · ${data.quality} (Piped)` : 'Full Audio (Piped)',
+                parsed.data.quality
+                  ? `Full Audio · ${parsed.data.quality} (Piped)`
+                  : 'Full Audio (Piped)',
               );
             }
             return;
