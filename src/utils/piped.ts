@@ -327,6 +327,7 @@ export function isPipedInstanceUnavailableError(message: string): boolean {
   const lower = (message || '').toLowerCase();
   return (
     lower.includes('could not find a working piped match') ||
+    lower.includes('could not reach a working piped instance') ||
     lower.includes('could not return an audio stream') ||
     lower.includes('api endpoint is unavailable') ||
     lower.includes('api route not found') ||

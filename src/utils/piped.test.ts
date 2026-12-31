@@ -140,6 +140,10 @@ test('isPipedInstanceUnavailableError identifies outage responses without flaggi
   assert.equal(isPipedInstanceUnavailableError('Piped audio stream error: fetch failed'), true);
   assert.equal(isPipedInstanceUnavailableError('HTTP 410'), true);
   assert.equal(isPipedInstanceUnavailableError('API endpoint is unavailable (HTTP 404).'), true);
+  assert.equal(
+    isPipedInstanceUnavailableError('Could not reach a working Piped instance (pipedapi.kavin.rocks: HTTP 525).'),
+    true,
+  );
   assert.equal(isPipedInstanceUnavailableError('Unsupported media content type.'), false);
   assert.equal(isPipedInstanceUnavailableError('Local track file not found'), false);
 });

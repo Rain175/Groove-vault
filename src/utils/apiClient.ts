@@ -5,7 +5,16 @@ import type {
   DiscographyData,
   TrackItem,
 } from '../types/music';
-import { classifyReleaseType, extractYear } from './archive';
+import { classifyReleaseType, extractYear, validateCustomApiUrl } from './archive';
+import {
+  DEFAULT_PIPED_INSTANCES,
+  DEFAULT_PIPED_INSTANCE_URL,
+  extractPipedVideoId,
+  pickBestPipedAudioStream,
+  scorePipedSearchCandidate,
+  type PipedAudioStream,
+  type PipedSearchItem,
+} from './piped';
 
 export interface SafeJsonResult<T> {
   ok: boolean;
@@ -108,7 +117,7 @@ export async function testPipedInstanceDirect(
     }
     return {
       ok: true,
-      message: `Connected directly (${latency} ms · ${parsed.data.items.length} results). Note: full-song server proxy is unavailable on this deployment.`,
+      message: `Connected directly (${latency} ms · ${parsed.data.items.length} results). Playback and downloads will connect directly to this instance.`,
     };
   } catch (err) {
     const msg =
@@ -121,6 +130,142 @@ export async function testPipedInstanceDirect(
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+export interface DirectPipedResolvedAudio {
+  streamUrl: string;
+  mimeType: string;
+  fileExtension: string;
+  quality: string;
+  videoId: string;
+  instanceUrl: string;
+}
+
+export async function resolvePipedAudioDirect(params: {
+  artist?: string;
+  title?: string;
+  durationMs?: number;
+  videoId?: string;
+  instanceUrl?: string;
+  autoFailover?: boolean;
+  signal?: AbortSignal;
+}): Promise<DirectPipedResolvedAudio> {
+  const preferredRaw = (params.instanceUrl || DEFAULT_PIPED_INSTANCE_URL).trim();
+  const preferredCheck = validateCustomApiUrl(preferredRaw);
+  const candidates: string[] = [];
+  if (preferredCheck.valid && preferredCheck.normalized) {
+    candidates.push(preferredCheck.normalized);
+  }
+  if (params.autoFailover !== false) {
+    for (const inst of DEFAULT_PIPED_INSTANCES) {
+      if (!candidates.includes(inst.apiUrl)) {
+        candidates.push(inst.apiUrl);
+      }
+      if (candidates.length >= 6) break;
+    }
+  }
+  if (candidates.length === 0) {
+    throw new Error('No valid Piped API instance URL configured.');
+  }
+
+  const fetchJsonShort = async <T>(url: string): Promise<T> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    const onAbort = () => controller.abort();
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return (await res.json()) as T;
+    } finally {
+      window.clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onAbort);
+    }
+  };
+
+  const errors: string[] = [];
+  const searchQuery = [params.artist || '', params.title || ''].join(' ').trim();
+
+  for (const baseUrl of candidates) {
+    if (params.signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+    try {
+      let videoId = params.videoId?.trim() || '';
+      if (!videoId) {
+        if (!searchQuery) {
+          throw new Error('Missing track title or artist.');
+        }
+        const searchData = await fetchJsonShort<{ items?: PipedSearchItem[] }>(
+          `${baseUrl}/search?q=${encodeURIComponent(searchQuery)}&filter=music_songs`,
+        );
+        const items = Array.isArray(searchData?.items) ? searchData.items : [];
+        let bestId = '';
+        let bestScore = -Infinity;
+        for (const item of items) {
+          const score = scorePipedSearchCandidate(item, {
+            artist: params.artist || '',
+            title: params.title || '',
+            durationMs: params.durationMs,
+          });
+          const candidateId = extractPipedVideoId(item);
+          if (candidateId && score > bestScore) {
+            bestScore = score;
+            bestId = candidateId;
+          }
+        }
+        if (!bestId || bestScore < 10) {
+          throw new Error('No matching track found');
+        }
+        videoId = bestId;
+      }
+
+      const streamData = await fetchJsonShort<{ audioStreams?: PipedAudioStream[] }>(
+        `${baseUrl}/streams/${encodeURIComponent(videoId)}`,
+      );
+      const selected = pickBestPipedAudioStream(streamData?.audioStreams || []);
+      if (!selected) {
+        throw new Error('No playable audio stream returned');
+      }
+      return {
+        streamUrl: selected.url,
+        mimeType: selected.mimeType,
+        fileExtension: selected.fileExtension,
+        quality: selected.quality,
+        videoId,
+        instanceUrl: baseUrl,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError' && params.signal?.aborted) {
+        throw err;
+      }
+      const host = (() => {
+        try {
+          return new URL(baseUrl).hostname;
+        } catch {
+          return baseUrl;
+        }
+      })();
+      const msg =
+        err instanceof DOMException && err.name === 'AbortError'
+          ? 'timed out'
+          : err instanceof Error
+            ? err.message
+            : 'unreachable';
+      errors.push(`${host}: ${msg}`);
+    }
+  }
+
+  throw new Error(
+    `Could not reach a working Piped instance (${errors.slice(0, 3).join('; ')}${
+      errors.length > 3 ? '; ...' : ''
+    }).`,
+  );
 }
 
 interface ItunesResult {

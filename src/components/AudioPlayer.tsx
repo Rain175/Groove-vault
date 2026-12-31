@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AppSettings, NowPlayingTrack } from '../types/music';
-import { safeReadJson } from '../utils/apiClient';
+import { resolvePipedAudioDirect, safeReadJson } from '../utils/apiClient';
 import { formatDuration } from '../utils/archive';
 import { getMixerAudioBlob } from '../utils/storage';
 import { extractFileFromSavedArchive } from '../utils/zipDownloader';
@@ -37,6 +37,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
   const [loadingTrack, setLoadingTrack] = useState(false);
   const [streamLabel, setStreamLabel] = useState<string>('');
   const [previewFallbackUrl, setPreviewFallbackUrl] = useState<string>('');
+  const [manualPreviewUrl, setManualPreviewUrl] = useState<string>('');
 
   useEffect(() => {
     let active = true;
@@ -46,6 +47,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
     setDuration(0);
     setStreamLabel('');
     setPreviewFallbackUrl('');
+    setManualPreviewUrl('');
 
     if (blobUrlRef.current) {
       URL.revokeObjectURL(blobUrlRef.current);
@@ -136,14 +138,33 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
               error?: string;
             }>(res);
             if (!parsed.ok || !parsed.data?.proxyUrl) {
-              const reason =
-                !parsed.isJson && res.status === 404
-                  ? 'Audio proxy endpoint is unavailable on this deployment.'
-                  : parsed.error || `Piped resolve failed (${res.status}).`;
-              throw new Error(reason);
+              if (!parsed.isJson && res.status === 404) {
+                const direct = await resolvePipedAudioDirect({
+                  artist: nowPlaying.track.artistName || nowPlaying.album.artistName || '',
+                  title: nowPlaying.track.title,
+                  durationMs: nowPlaying.track.durationMs,
+                  videoId: nowPlaying.track.pipedVideoId,
+                  instanceUrl: settings.pipedInstanceUrl,
+                  autoFailover: settings.pipedAutoFailover,
+                  signal: controller.signal,
+                });
+                if (active) {
+                  setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');
+                  setManualPreviewUrl(directPreview);
+                  setResolvedUrl(direct.streamUrl);
+                  setStreamLabel(
+                    direct.quality
+                      ? `Full Audio · ${direct.quality} (Piped)`
+                      : 'Full Audio (Piped)',
+                  );
+                }
+                return;
+              }
+              throw new Error(parsed.error || `Piped resolve failed (${res.status}).`);
             }
             if (active) {
               setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');
+              setManualPreviewUrl(directPreview);
               setResolvedUrl(parsed.data.proxyUrl);
               setStreamLabel(
                 parsed.data.quality
@@ -161,6 +182,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
               } else {
                 setResolvedUrl('');
                 setStreamLabel('Piped unavailable');
+                setManualPreviewUrl(directPreview);
                 setLoadError(
                   err instanceof Error
                     ? err.message
@@ -368,9 +390,24 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
             </span>
           </div>
           {loadError ? (
-            <span className="max-w-md truncate text-[11px] text-[#F87171]" title={loadError}>
-              {loadError}
-            </span>
+            <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
+              <span className="max-w-md truncate text-[#F87171]" title={loadError}>
+                {loadError}
+              </span>
+              {manualPreviewUrl && resolvedUrl !== manualPreviewUrl ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadError(null);
+                    setResolvedUrl(manualPreviewUrl);
+                    setStreamLabel('30s Preview (Piped unavailable)');
+                  }}
+                  className="whitespace-nowrap rounded border border-[#D99B26]/50 bg-[#D99B26]/15 px-2 py-0.5 font-medium text-[#F5C563] transition-colors hover:bg-[#D99B26]/25"
+                >
+                  Play 30s Preview
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
 

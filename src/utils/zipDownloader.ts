@@ -16,7 +16,7 @@ import {
   formatTrackFileName,
   sanitizePathSegment,
 } from './archive';
-import { isDirectCorsMediaHost } from './apiClient';
+import { isDirectCorsMediaHost, resolvePipedAudioDirect } from './apiClient';
 import { embedAudioMetadata } from './audioTagger';
 import { buildPipedStreamPath, isPipedInstanceUnavailableError } from './piped';
 import { getArchiveZipBlob, getMixerAudioBlob, saveArchiveToLocalStorage } from './storage';
@@ -157,6 +157,60 @@ async function fetchMediaWithDirectFallback(
       return await fetchWithRetry(directUrl, maxRetries, signal, onRetry);
     }
     throw err;
+  }
+}
+
+async function fetchPipedAudioWithDirectFallback(params: {
+  pipedUrl: string;
+  artist: string;
+  title: string;
+  durationMs?: number;
+  videoId?: string;
+  instanceUrl?: string;
+  autoFailover?: boolean;
+  maxRetries: number;
+  signal: AbortSignal;
+  onRetry: (attempt: number, errorText: string) => void;
+}): Promise<{ buffer: ArrayBuffer; extension?: string; videoId?: string; quality?: string }> {
+  try {
+    const res = await fetchBufferWithRetry(
+      params.pipedUrl,
+      params.maxRetries,
+      params.signal,
+      params.onRetry,
+    );
+    return {
+      buffer: res.buffer,
+      extension: res.headers.get('X-Piped-Extension') || undefined,
+      videoId: res.headers.get('X-Piped-Video-Id') || undefined,
+      quality: res.headers.get('X-Piped-Quality') || undefined,
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    const isMissingRoute =
+      Boolean((err as { isNonJson404?: boolean })?.isNonJson404) ||
+      (err instanceof Error && err.message.toLowerCase().includes('api endpoint is unavailable'));
+    if (!isMissingRoute) {
+      throw err;
+    }
+    const direct = await resolvePipedAudioDirect({
+      artist: params.artist,
+      title: params.title,
+      durationMs: params.durationMs,
+      videoId: params.videoId,
+      instanceUrl: params.instanceUrl,
+      autoFailover: params.autoFailover,
+      signal: params.signal,
+    });
+    const buffer = await fetchWithRetry(direct.streamUrl, 0, params.signal, params.onRetry);
+    return {
+      buffer,
+      extension: direct.fileExtension,
+      videoId: direct.videoId,
+      quality: direct.quality,
+    };
   }
 }
 
@@ -454,18 +508,24 @@ export async function runDiscographyZipJob(params: {
               download: true,
             });
             try {
-              const res = await fetchBufferWithRetry(
+              const res = await fetchPipedAudioWithDirectFallback({
                 pipedUrl,
-                pipedMaxRetries,
+                artist: track.artistName || album.artistName || artist.name,
+                title: track.title,
+                durationMs: track.durationMs,
+                videoId: task.pipedVideoId,
+                instanceUrl: settings.pipedInstanceUrl,
+                autoFailover: settings.pipedAutoFailover,
+                maxRetries: pipedMaxRetries,
                 signal,
-                (attempt, errText) => {
+                onRetry: (attempt, errText) => {
                   retriedFiles += 1;
                   pushLog(`Retry ${attempt} via Piped for ${task.label} (${errText})`, 'retry');
                   emitProgress(task.label);
                 },
-              );
+              });
               buffer = res.buffer;
-              resolvedExt = res.headers.get('X-Piped-Extension') || undefined;
+              resolvedExt = res.extension;
               downloadedFromPiped = true;
             } catch (pipedErr) {
               if (pipedErr instanceof DOMException && pipedErr.name === 'AbortError') {
@@ -547,22 +607,26 @@ export async function runDiscographyZipJob(params: {
             download: true,
           });
           try {
-            const res = await fetchBufferWithRetry(
+            const res = await fetchPipedAudioWithDirectFallback({
               pipedUrl,
-              pipedMaxRetries,
+              artist: track.artistName || album.artistName || artist.name,
+              title: track.title,
+              durationMs: track.durationMs,
+              videoId: task.pipedVideoId,
+              instanceUrl: settings.pipedInstanceUrl,
+              autoFailover: settings.pipedAutoFailover,
+              maxRetries: pipedMaxRetries,
               signal,
-              (attempt, errText) => {
+              onRetry: (attempt, errText) => {
                 retriedFiles += 1;
                 pushLog(`Retry ${attempt} via Piped for ${task.label} (${errText})`, 'retry');
                 emitProgress(task.label);
               },
-            );
+            });
             buffer = res.buffer;
-            resolvedExt = res.headers.get('X-Piped-Extension') || undefined;
-            const videoIdHeader = res.headers.get('X-Piped-Video-Id');
-            const qualityHeader = res.headers.get('X-Piped-Quality');
-            if (videoIdHeader) track.pipedVideoId = videoIdHeader;
-            if (qualityHeader) track.streamQuality = qualityHeader;
+            resolvedExt = res.extension;
+            if (res.videoId) track.pipedVideoId = res.videoId;
+            if (res.quality) track.streamQuality = res.quality;
             downloadedFromPiped = true;
           } catch (pipedErr) {
             if (pipedErr instanceof DOMException && pipedErr.name === 'AbortError') {
