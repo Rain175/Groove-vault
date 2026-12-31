@@ -1,6 +1,6 @@
 export type ReleaseType = 'album' | 'ep' | 'single' | 'compilation';
 
-export type ApiSourceMode = 'piped' | 'open-catalog' | 'kadhan-custom';
+export type ApiSourceMode = 'piped' | 'invidious' | 'open-catalog';
 
 export type FolderTemplate = 'year-album' | 'index-album-year' | 'album-only';
 
@@ -11,6 +11,13 @@ export interface PipedInstanceInfo {
   apiUrl: string;
   locations?: string;
   cdn?: boolean;
+}
+
+export interface InvidiousInstanceInfo {
+  name: string;
+  apiUrl: string;
+  api?: boolean;
+  cors?: boolean;
 }
 
 export interface ArtistSummary {
@@ -40,8 +47,9 @@ export interface TrackItem {
   isPreview?: boolean;
   localBlobId?: string;
   pipedVideoId?: string;
+  invidiousVideoId?: string;
   streamQuality?: string;
-  sourceType?: 'piped' | 'preview' | 'custom' | 'local';
+  sourceType?: 'piped' | 'invidious' | 'preview' | 'custom' | 'local';
   fileExtension: string;
 }
 
@@ -76,6 +84,9 @@ export interface AppSettings {
   pipedInstanceUrl: string;
   pipedAutoFailover: boolean;
   pipedFallbackToPreview: boolean;
+  invidiousInstanceUrl: string;
+  invidiousAutoFailover: boolean;
+  invidiousFallbackToPreview: boolean;
   customApiBaseUrl: string;
   folderTemplate: FolderTemplate;
   compressionLevel: CompressionLevel;
@@ -93,6 +104,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   pipedInstanceUrl: 'https://pipedapi.kavin.rocks',
   pipedAutoFailover: true,
   pipedFallbackToPreview: true,
+  invidiousInstanceUrl: 'https://invidious.tiekoetter.com',
+  invidiousAutoFailover: true,
+  invidiousFallbackToPreview: true,
   customApiBaseUrl: '',
   folderTemplate: 'year-album',
   compressionLevel: 'balanced',

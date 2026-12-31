@@ -84,9 +84,17 @@ export function loadSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const rawSource = parsed.apiSource as string | undefined;
+    const apiSource =
+      rawSource === 'kadhan-custom'
+        ? 'invidious'
+        : rawSource === 'piped' || rawSource === 'invidious' || rawSource === 'open-catalog'
+          ? rawSource
+          : DEFAULT_SETTINGS.apiSource;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      apiSource,
       pipedInstanceUrl:
         typeof parsed.pipedInstanceUrl === 'string' && parsed.pipedInstanceUrl.trim()
           ? parsed.pipedInstanceUrl.trim()
@@ -99,6 +107,18 @@ export function loadSettings(): AppSettings {
         typeof parsed.pipedFallbackToPreview === 'boolean'
           ? parsed.pipedFallbackToPreview
           : DEFAULT_SETTINGS.pipedFallbackToPreview,
+      invidiousInstanceUrl:
+        typeof parsed.invidiousInstanceUrl === 'string' && parsed.invidiousInstanceUrl.trim()
+          ? parsed.invidiousInstanceUrl.trim()
+          : DEFAULT_SETTINGS.invidiousInstanceUrl,
+      invidiousAutoFailover:
+        typeof parsed.invidiousAutoFailover === 'boolean'
+          ? parsed.invidiousAutoFailover
+          : DEFAULT_SETTINGS.invidiousAutoFailover,
+      invidiousFallbackToPreview:
+        typeof parsed.invidiousFallbackToPreview === 'boolean'
+          ? parsed.invidiousFallbackToPreview
+          : DEFAULT_SETTINGS.invidiousFallbackToPreview,
       concurrency: Math.min(6, Math.max(1, Number(parsed.concurrency) || DEFAULT_SETTINGS.concurrency)),
       maxRetries: Math.min(5, Math.max(0, Number(parsed.maxRetries ?? DEFAULT_SETTINGS.maxRetries))),
     };

@@ -288,6 +288,15 @@ export function DiscoverView({
                         : 'Full songs via Piped'}
                     </span>
                   </>
+                ) : settings.apiSource === 'invidious' ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className={settings.invidiousFallbackToPreview ? 'text-[#D99B26]' : 'text-[#4ADE80]'}>
+                      {settings.invidiousFallbackToPreview
+                        ? 'Invidious full audio (30s fallback if offline)'
+                        : 'Full songs via Invidious'}
+                    </span>
+                  </>
                 ) : null}
               </p>
             </div>
@@ -508,7 +517,12 @@ export function DiscoverView({
                                 <button
                                   type="button"
                                   onClick={() => onPlayTrack(track, album, albumQueue, tIdx)}
-                                  disabled={settings.apiSource !== 'piped' && !track.previewUrl && !track.downloadUrl}
+                                  disabled={
+                                    settings.apiSource !== 'piped' &&
+                                    settings.apiSource !== 'invidious' &&
+                                    !track.previewUrl &&
+                                    !track.downloadUrl
+                                  }
                                   aria-label={`Play ${track.title}`}
                                   className="shrink-0 rounded p-1 text-[#9CA3AF] transition-colors hover:text-[#D99B26] disabled:opacity-25 focus-visible:outline-2 focus-visible:outline-[#D99B26]"
                                 >
@@ -526,7 +540,12 @@ export function DiscoverView({
                                       mixKey: `disc-${track.id}-${Date.now()}`,
                                     })
                                   }
-                                  disabled={settings.apiSource !== 'piped' && !track.previewUrl && !track.downloadUrl}
+                                  disabled={
+                                    settings.apiSource !== 'piped' &&
+                                    settings.apiSource !== 'invidious' &&
+                                    !track.previewUrl &&
+                                    !track.downloadUrl
+                                  }
                                   aria-label={`Add ${track.title} to Playlist Mixer`}
                                   title="Add to Playlist Mixer"
                                   className="shrink-0 rounded p-1 text-[#6B7280] transition-colors hover:text-[#D99B26] disabled:opacity-25 focus-visible:outline-2 focus-visible:outline-[#D99B26]"
@@ -569,7 +588,7 @@ export function DiscoverView({
         <div className="relative z-10 max-w-2xl px-6 py-10 sm:px-10 sm:py-14">
           <p className="text-xs font-medium text-[#D99B26]">
             {activeSourceLabel}
-            {settings.apiSource === 'piped'
+            {settings.apiSource === 'piped' || settings.apiSource === 'invidious'
               ? ' · Full streams & downloads'
               : settings.apiSource === 'open-catalog'
                 ? ' · 30s previews'
@@ -642,17 +661,33 @@ export function DiscoverView({
             Manage Piped Instance
           </button>
         </div>
-      ) : settings.apiSource === 'open-catalog' ? (
+      ) : settings.apiSource === 'invidious' ? (
         <div className="flex flex-col justify-between gap-3 border-b border-white/8 pb-5 sm:flex-row sm:items-center">
           <p className="text-xs leading-relaxed text-[#9CA3AF]">
-            The Open Music Catalog provides album artwork, full tracklists, and 30-second audio previews (not full songs). Switch to Piped Full Audio or connect a custom API in Settings for full-length downloads.
+            Using Open Music Catalog metadata paired with <span className="text-[#E5E7EB]">Invidious</span> for full-length song streaming and ZIP downloads (instance: <span className="font-mono text-[#D1D5DB]">{settings.invidiousInstanceUrl}</span>)
+            {settings.invidiousFallbackToPreview
+              ? '. Falls back to playable 30s catalog previews if Invidious is unreachable.'
+              : '.'}
           </p>
           <button
             type="button"
             onClick={onOpenSettings}
             className="self-start whitespace-nowrap shrink-0 text-xs font-semibold text-[#D99B26] transition-colors hover:text-[#E5AC3D] sm:self-auto"
           >
-            Switch to Piped API
+            Manage Invidious Instance
+          </button>
+        </div>
+      ) : settings.apiSource === 'open-catalog' ? (
+        <div className="flex flex-col justify-between gap-3 border-b border-white/8 pb-5 sm:flex-row sm:items-center">
+          <p className="text-xs leading-relaxed text-[#9CA3AF]">
+            The Open Music Catalog provides album artwork, full tracklists, and 30-second audio previews (not full songs). Switch to Piped or Invidious in Settings for full-length downloads.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="self-start whitespace-nowrap shrink-0 text-xs font-semibold text-[#D99B26] transition-colors hover:text-[#E5AC3D] sm:self-auto"
+          >
+            Switch Audio Source
           </button>
         </div>
       ) : null}

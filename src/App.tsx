@@ -114,11 +114,11 @@ export default function App() {
     if (settings.apiSource === 'piped') {
       return 'Piped Full Audio';
     }
-    if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
-      return 'Custom API';
+    if (settings.apiSource === 'invidious') {
+      return 'Invidious Audio';
     }
     return 'Open Music Catalog';
-  }, [settings.apiSource, settings.customApiBaseUrl]);
+  }, [settings.apiSource]);
 
   const totalArchiveBytes = useMemo(
     () => archives.reduce((sum, a) => sum + a.zipSizeBytes, 0),
@@ -157,14 +157,9 @@ export default function App() {
 
       try {
         const params = new URLSearchParams({ q: term });
-        const useCustomApi =
-          settings.apiSource === 'kadhan-custom' && Boolean(settings.customApiBaseUrl.trim());
-        if (useCustomApi) {
-          params.set('customBase', settings.customApiBaseUrl.trim());
-        }
         const res = await fetch(`/api/search?${params.toString()}`);
         const parsed = await safeReadJson<{ artists?: ArtistSummary[]; error?: string }>(res);
-        if (!parsed.isJson && !useCustomApi) {
+        if (!parsed.isJson) {
           const directArtists = await searchOpenCatalogDirect(term);
           setSearchResults(directArtists);
           return;
@@ -180,7 +175,7 @@ export default function App() {
         setSearching(false);
       }
     },
-    [settings.apiSource, settings.customApiBaseUrl],
+    [],
   );
 
   const handleSelectArtist = useCallback(
@@ -191,19 +186,17 @@ export default function App() {
 
       try {
         const params = new URLSearchParams();
-        const useCustomApi =
-          settings.apiSource === 'kadhan-custom' && Boolean(settings.customApiBaseUrl.trim());
         if (settings.apiSource === 'piped') {
           params.set('mode', 'piped');
-        } else if (useCustomApi) {
-          params.set('customBase', settings.customApiBaseUrl.trim());
+        } else if (settings.apiSource === 'invidious') {
+          params.set('mode', 'invidious');
         }
         const qs = params.toString();
         const res = await fetch(
           `/api/artist/${encodeURIComponent(artist.id)}/discography${qs ? `?${qs}` : ''}`,
         );
         const parsed = await safeReadJson<DiscographyData & { error?: string }>(res);
-        if (!parsed.isJson && !useCustomApi) {
+        if (!parsed.isJson) {
           const directDiscography = await fetchOpenCatalogDiscographyDirect(artist.id);
           setSelectedDiscography(directDiscography);
           return;
@@ -220,7 +213,7 @@ export default function App() {
         setLoadingDiscography(false);
       }
     },
-    [settings.apiSource, settings.customApiBaseUrl],
+    [settings.apiSource],
   );
 
   const patchJob = useCallback((jobId: string, patch: Partial<DownloadJob>) => {

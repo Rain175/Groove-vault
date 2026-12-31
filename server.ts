@@ -23,9 +23,20 @@ import {
   type PipedAudioStream,
   type PipedSearchItem,
 } from './src/utils/piped.ts';
+import {
+  DEFAULT_INVIDIOUS_INSTANCES,
+  DEFAULT_INVIDIOUS_INSTANCE_URL,
+  extractInvidiousVideoId,
+  parseInvidiousInstancesList,
+  pickBestInvidiousAudioStream,
+  scoreInvidiousSearchCandidate,
+  type InvidiousAdaptiveFormat,
+  type InvidiousSearchItem,
+} from './src/utils/invidious.ts';
 import type {
   AlbumItem,
   ArtistSummary,
+  InvidiousInstanceInfo,
   DiscographyData,
   PipedInstanceInfo,
   TrackItem,
@@ -736,12 +747,12 @@ function normalizeCustomArtists(payload: unknown): ArtistSummary[] {
         id,
         name,
         genre: String(item.genre ?? item.primaryGenreName ?? 'Music'),
-        source: 'kadhan-custom' as const,
+        source: 'open-catalog' as const,
         artworkUrl: typeof item.artworkUrl === 'string' ? item.artworkUrl : typeof item.image === 'string' ? item.image : undefined,
         albumCount: typeof item.albumCount === 'number' ? item.albumCount : undefined,
       };
     })
-    .filter((x): x is NonNullable<typeof x> => x !== null) as ArtistSummary[];
+    .filter((x): x is NonNullable<typeof x> => x !== null);
 }
 
 function normalizeCustomDiscography(payload: unknown, artistId: string, baseUrl: string): DiscographyData {
@@ -752,7 +763,7 @@ function normalizeCustomDiscography(payload: unknown, artistId: string, baseUrl:
     id: String(rawArtist.id ?? artistId),
     name: artistName,
     genre: String(rawArtist.genre ?? 'Music'),
-    source: 'kadhan-custom',
+    source: 'open-catalog',
     artworkUrl: typeof rawArtist.artworkUrl === 'string' ? rawArtist.artworkUrl : undefined,
   };
 
@@ -1269,6 +1280,464 @@ async function createServer() {
     }
   });
 
+  const invidiousInstancesCache: { fetchedAt: number; instances: InvidiousInstanceInfo[] } = {
+    fetchedAt: 0,
+    instances: [...DEFAULT_INVIDIOUS_INSTANCES],
+  };
+  const invidiousMatchCache = new Map<string, { videoId: string; expiresAt: number }>();
+  const invidiousStreamCache = new Map<
+    string,
+    {
+      videoId: string;
+      audioUrl: string;
+      mimeType: string;
+      fileExtension: string;
+      bitrate: number;
+      quality: string;
+      instance: string;
+      title?: string;
+      uploader?: string;
+      durationSec?: number;
+      expiresAt: number;
+    }
+  >();
+
+  const loadInvidiousInstances = async (): Promise<InvidiousInstanceInfo[]> => {
+    if (Date.now() - invidiousInstancesCache.fetchedAt < 30 * 60 * 1000 && invidiousInstancesCache.instances.length > 0) {
+      return invidiousInstancesCache.instances;
+    }
+    try {
+      const res = await fetchWithSafeRedirects('https://api.invidious.io/instances.json', {
+        timeoutMs: 6000,
+        headers: { Accept: 'application/json', 'User-Agent': 'GrooveVault/1.0' },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const parsed = parseInvidiousInstancesList(json);
+        const merged: InvidiousInstanceInfo[] = [...DEFAULT_INVIDIOUS_INSTANCES];
+        for (const inst of parsed) {
+          if (!merged.some((m) => m.apiUrl === inst.apiUrl)) {
+            merged.push(inst);
+          }
+        }
+        invidiousInstancesCache.instances = merged.slice(0, 20);
+        invidiousInstancesCache.fetchedAt = Date.now();
+      }
+    } catch {
+      // Keep default list
+    }
+    return invidiousInstancesCache.instances;
+  };
+
+  const buildCandidateInvidiousInstances = async (
+    preferred: string,
+    autoFailover: boolean,
+  ): Promise<string[]> => {
+    const check = validateCustomApiUrl(preferred);
+    if (!check.valid || !check.normalized) {
+      throw new Error(check.error || 'Invalid Invidious instance URL.');
+    }
+    const candidates = [check.normalized];
+    if (autoFailover) {
+      const list = await loadInvidiousInstances();
+      for (const inst of list) {
+        if (!candidates.includes(inst.apiUrl)) {
+          candidates.push(inst.apiUrl);
+        }
+        if (candidates.length >= 6) break;
+      }
+    }
+    return candidates;
+  };
+
+  const searchInvidiousOnInstance = async (
+    baseUrl: string,
+    query: string,
+  ): Promise<InvidiousSearchItem[]> => {
+    const res = await fetchWithSafeRedirects(
+      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
+      {
+        timeoutMs: 7000,
+        headers: { Accept: 'application/json', 'User-Agent': 'GrooveVault/1.0' },
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return Array.isArray(data) ? (data as InvidiousSearchItem[]) : [];
+  };
+
+  const resolveInvidiousAudioStream = async (params: {
+    videoId?: string;
+    artist?: string;
+    title?: string;
+    durationMs?: number;
+    preferredInstance: string;
+    autoFailover: boolean;
+    forceRefresh?: boolean;
+  }) => {
+    const instances = await buildCandidateInvidiousInstances(
+      params.preferredInstance,
+      params.autoFailover,
+    );
+    const matchKey = `${(params.artist || '').toLowerCase()}::${(params.title || '').toLowerCase()}::${Math.round((params.durationMs || 0) / 1000)}`;
+
+    if (!params.forceRefresh && params.videoId) {
+      const cached = invidiousStreamCache.get(params.videoId);
+      if (cached && cached.expiresAt > Date.now()) return cached;
+    } else if (!params.forceRefresh && matchKey.length > 4) {
+      const match = invidiousMatchCache.get(matchKey);
+      if (match && match.expiresAt > Date.now()) {
+        const cached = invidiousStreamCache.get(match.videoId);
+        if (cached && cached.expiresAt > Date.now()) return cached;
+      }
+    }
+
+    const errors: string[] = [];
+    const searchQuery = [params.artist || '', params.title || ''].join(' ').trim();
+
+    for (const baseUrl of instances) {
+      try {
+        let videoId =
+          params.videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(params.videoId) ? params.videoId : '';
+        if (!videoId) {
+          if (!searchQuery) throw new Error('Missing artist/title query.');
+          const items = await searchInvidiousOnInstance(baseUrl, searchQuery);
+          let bestId = '';
+          let bestScore = -Infinity;
+          for (const item of items) {
+            const score = scoreInvidiousSearchCandidate(item, {
+              artist: params.artist || '',
+              title: params.title || '',
+              durationMs: params.durationMs,
+            });
+            const cid = extractInvidiousVideoId(item);
+            if (cid && score > bestScore) {
+              bestScore = score;
+              bestId = cid;
+            }
+          }
+          if (!bestId || bestScore < 10) throw new Error('No matching track found');
+          videoId = bestId;
+        }
+
+        const streamRes = await fetchWithSafeRedirects(
+          `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`,
+          {
+            timeoutMs: 8000,
+            headers: { Accept: 'application/json', 'User-Agent': 'GrooveVault/1.0' },
+          },
+        );
+        if (!streamRes.ok) throw new Error(`HTTP ${streamRes.status}`);
+        const payload = (await streamRes.json()) as {
+          title?: string;
+          author?: string;
+          lengthSeconds?: number;
+          adaptiveFormats?: InvidiousAdaptiveFormat[];
+        };
+        const selected = pickBestInvidiousAudioStream(payload.adaptiveFormats || []);
+        if (!selected) throw new Error('No playable audio stream returned');
+
+        const entry = {
+          videoId,
+          audioUrl: selected.url,
+          mimeType: selected.mimeType,
+          fileExtension: selected.fileExtension,
+          bitrate: selected.bitrate,
+          quality: selected.quality,
+          instance: baseUrl,
+          title: payload.title,
+          uploader: payload.author,
+          durationSec: payload.lengthSeconds,
+          expiresAt: Date.now() + 25 * 60 * 1000,
+        };
+        if (invidiousMatchCache.size >= MAX_CACHE_ENTRIES) {
+          const firstKey = invidiousMatchCache.keys().next().value;
+          if (firstKey) invidiousMatchCache.delete(firstKey);
+        }
+        if (invidiousStreamCache.size >= MAX_CACHE_ENTRIES) {
+          const firstKey = invidiousStreamCache.keys().next().value;
+          if (firstKey) invidiousStreamCache.delete(firstKey);
+        }
+        invidiousStreamCache.set(videoId, entry);
+        if (!params.videoId && matchKey.length > 4) {
+          invidiousMatchCache.set(matchKey, { videoId, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
+        }
+        return entry;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unreachable';
+        errors.push(`${new URL(baseUrl).hostname}: ${msg}`);
+      }
+    }
+
+    throw new Error(
+      `Could not find a working Invidious match (${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}). Try switching instances in Settings.`,
+    );
+  };
+
+  app.get('/api/invidious/instances', async (_req, res) => {
+    const instances = await loadInvidiousInstances();
+    res.json({ instances });
+  });
+
+  app.post('/api/invidious/test', async (req, res) => {
+    const rawUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
+    const check = validateCustomApiUrl(rawUrl);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ ok: false, error: check.error || 'Invalid Invidious instance URL.' });
+      return;
+    }
+    const startedAt = Date.now();
+    try {
+      const probe = await fetchWithSafeRedirects(
+        `${check.normalized}/api/v1/search?q=daft+punk&type=video`,
+        {
+          timeoutMs: 7000,
+          headers: { Accept: 'application/json', 'User-Agent': 'GrooveVault/1.0' },
+        },
+      );
+      const latencyMs = Date.now() - startedAt;
+      if (!probe.ok) {
+        res.json({
+          ok: false,
+          status: probe.status,
+          latencyMs,
+          message: `Instance responded with HTTP ${probe.status} (${latencyMs} ms). Try another Invidious instance.`,
+        });
+        return;
+      }
+      const data = await probe.json().catch(() => null);
+      if (!Array.isArray(data)) {
+        res.json({
+          ok: false,
+          status: probe.status,
+          latencyMs,
+          message: 'Instance responded, but its /api/v1/search API did not return JSON results.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        status: probe.status,
+        latencyMs,
+        message: `Connected (${latencyMs} ms · ${data.length} results). Invidious instance is ready.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Could not reach Invidious instance: ${err.message}`
+            : 'Invidious connection failed.',
+      });
+    }
+  });
+
+  app.get('/api/invidious/resolve', async (req, res) => {
+    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim().slice(0, 160) : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim().slice(0, 200) : '';
+    const durationMs = Number(req.query.durationMs) || 0;
+    const preferredInstance =
+      typeof req.query.instance === 'string' && req.query.instance.trim()
+        ? req.query.instance.trim()
+        : DEFAULT_INVIDIOUS_INSTANCE_URL;
+    const autoFailover = req.query.failover !== '0';
+
+    try {
+      const resolved = await resolveInvidiousAudioStream({
+        videoId: videoId || undefined,
+        artist,
+        title,
+        durationMs: durationMs > 0 ? durationMs : undefined,
+        preferredInstance,
+        autoFailover,
+      });
+      const streamParams = new URLSearchParams({
+        videoId: resolved.videoId,
+        instance: resolved.instance,
+        failover: autoFailover ? '1' : '0',
+      });
+      res.json({
+        ok: true,
+        videoId: resolved.videoId,
+        title: resolved.title,
+        uploader: resolved.uploader,
+        durationSec: resolved.durationSec,
+        instance: resolved.instance,
+        mimeType: resolved.mimeType,
+        fileExtension: resolved.fileExtension,
+        bitrate: resolved.bitrate,
+        quality: resolved.quality,
+        proxyUrl: `/api/invidious/stream?${streamParams.toString()}`,
+      });
+    } catch (err) {
+      const ytdlp = await detectYtDlp();
+      if (ytdlp.available && (videoId || artist || title)) {
+        const streamParams = new URLSearchParams({
+          failover: autoFailover ? '1' : '0',
+          engine: 'ytdlp',
+        });
+        if (videoId) streamParams.set('videoId', videoId);
+        if (artist) streamParams.set('artist', artist);
+        if (title) streamParams.set('title', title);
+        res.json({
+          ok: true,
+          videoId: videoId || undefined,
+          instance: 'yt-dlp (local server)',
+          mimeType: 'audio/mp4',
+          fileExtension: 'm4a',
+          quality: 'Best Audio (yt-dlp)',
+          proxyUrl: `/api/piped/stream?${streamParams.toString()}`,
+        });
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to resolve full audio via Invidious.',
+      });
+    }
+  });
+
+  app.get('/api/invidious/stream', async (req, res) => {
+    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim().slice(0, 160) : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim().slice(0, 200) : '';
+    const durationMs = Number(req.query.durationMs) || 0;
+    const preferredInstance =
+      typeof req.query.instance === 'string' && req.query.instance.trim()
+        ? req.query.instance.trim()
+        : DEFAULT_INVIDIOUS_INSTANCE_URL;
+    const autoFailover = req.query.failover !== '0';
+    const isDownload = req.query.download === '1';
+
+    let resolved;
+    try {
+      resolved = await resolveInvidiousAudioStream({
+        videoId: videoId || undefined,
+        artist,
+        title,
+        durationMs: durationMs > 0 ? durationMs : undefined,
+        preferredInstance,
+        autoFailover,
+      });
+    } catch (err) {
+      const invMsg = err instanceof Error ? err.message : 'Failed to resolve Invidious audio stream.';
+      const ytdlp = await detectYtDlp();
+      if (ytdlp.available) {
+        try {
+          const result = await downloadWithYtDlp({ videoId, artist, title });
+          res.setHeader('X-Invidious-Extension', result.fileExtension);
+          res.setHeader('X-Invidious-Quality', 'Best Audio (yt-dlp)');
+          res.setHeader('X-Invidious-Instance', 'yt-dlp');
+          res.setHeader('Content-Type', result.mimeType);
+          res.setHeader('Content-Length', String(result.buffer.byteLength));
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(result.buffer);
+          return;
+        } catch (ytErr) {
+          const ytMsg = ytErr instanceof Error ? ytErr.message : 'yt-dlp failed.';
+          res.status(502).json({ error: `${invMsg} (${ytMsg})` });
+          return;
+        }
+      }
+      res.status(502).json({ error: invMsg });
+      return;
+    }
+
+    const fetchUpstreamAudio = async (streamUrl: string): Promise<Response> => {
+      const headers: Record<string, string> = {
+        'User-Agent': 'GrooveVault/1.0 (Discography Archiver)',
+        Accept: 'audio/*,*/*;q=0.8',
+      };
+      if (!isDownload && typeof req.headers.range === 'string' && req.headers.range.trim()) {
+        headers.Range = req.headers.range;
+      }
+      return await fetchWithSafeRedirects(streamUrl, {
+        timeoutMs: 25000,
+        maxHops: 3,
+        headers,
+      });
+    };
+
+    try {
+      let upstream = await fetchUpstreamAudio(resolved.audioUrl);
+      if (!upstream.ok && [403, 404, 410].includes(upstream.status)) {
+        resolved = await resolveInvidiousAudioStream({
+          videoId: resolved.videoId,
+          preferredInstance: resolved.instance,
+          autoFailover,
+          forceRefresh: true,
+        });
+        upstream = await fetchUpstreamAudio(resolved.audioUrl);
+      }
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(502).json({ error: `Invidious audio host returned HTTP ${upstream.status}.` });
+        return;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || resolved.mimeType || 'audio/mp4').toLowerCase();
+      const safeTypes = ['audio/', 'application/octet-stream', 'video/mp4', 'video/webm'];
+      if (!safeTypes.some((prefix) => contentType.startsWith(prefix))) {
+        res.status(415).json({ error: 'Upstream Invidious stream returned an unsupported content type.' });
+        return;
+      }
+
+      const contentLength = Number(upstream.headers.get('content-length') || 0);
+      if (isDownload && contentLength > MAX_PROXY_BYTES) {
+        res.status(413).json({ error: 'Audio track exceeds 60 MB size limit.' });
+        return;
+      }
+
+      res.setHeader('X-Invidious-Video-Id', resolved.videoId);
+      res.setHeader('X-Invidious-Extension', resolved.fileExtension);
+      res.setHeader('X-Invidious-Bitrate', String(resolved.bitrate || 0));
+      res.setHeader('X-Invidious-Quality', resolved.quality);
+      res.setHeader('X-Invidious-Instance', resolved.instance);
+      res.setHeader('Content-Type', contentType.startsWith('audio/') ? contentType : resolved.mimeType);
+
+      if (isDownload) {
+        const arrayBuffer = await upstream.arrayBuffer();
+        if (arrayBuffer.byteLength > MAX_PROXY_BYTES) {
+          res.status(413).json({ error: 'Audio track exceeds 60 MB size limit.' });
+          return;
+        }
+        res.setHeader('Content-Length', String(arrayBuffer.byteLength));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(Buffer.from(arrayBuffer));
+        return;
+      }
+
+      res.status(upstream.status);
+      res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (contentLength > 0) res.setHeader('Content-Length', String(contentLength));
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+      req.on('close', () => nodeStream.destroy());
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).json({ error: 'Stream interrupted.' });
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? `Invidious audio stream error: ${err.message}` : 'Invidious audio stream error.',
+        });
+      }
+    }
+  });
+
   app.post('/api/test-endpoint', async (req, res) => {
     const rawUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
     const check = validateCustomApiUrl(rawUrl);
@@ -1374,6 +1843,8 @@ async function createServer() {
       const discography = await fetchOpenCatalogDiscography(artistId);
       if (req.query.mode === 'piped') {
         discography.sourceLabel = 'Open Music Catalog + Piped Audio';
+      } else if (req.query.mode === 'invidious') {
+        discography.sourceLabel = 'Open Music Catalog + Invidious Audio';
       }
       res.json(discography);
     } catch (err) {
@@ -1526,6 +1997,82 @@ async function createServer() {
       } catch (err) {
         res.status(400).json({
           error: err instanceof Error ? err.message : 'Invalid Piped configuration.',
+        });
+        return;
+      }
+    }
+
+    if (req.query.mode === 'invidious') {
+      const preferredInstance =
+        typeof req.query.instance === 'string' && req.query.instance.trim()
+          ? req.query.instance.trim()
+          : DEFAULT_INVIDIOUS_INSTANCE_URL;
+      const autoFailover = req.query.failover !== '0';
+
+      try {
+        const instances = await buildCandidateInvidiousInstances(preferredInstance, autoFailover);
+        const errors: string[] = [];
+
+        for (const baseUrl of instances) {
+          try {
+            const items = await searchInvidiousOnInstance(baseUrl, q);
+            const tracks = items
+              .filter((item) => (item.type || 'video').toLowerCase() === 'video' && !item.liveNow)
+              .map((item) => {
+                const videoId = extractInvidiousVideoId(item);
+                if (!videoId || !item.title) return null;
+                const streamParams = new URLSearchParams({
+                  videoId,
+                  instance: baseUrl,
+                  failover: autoFailover ? '1' : '0',
+                });
+                const streamUrl = `/api/invidious/stream?${streamParams.toString()}`;
+                const thumb =
+                  item.videoThumbnails?.find((t) => t.quality === 'high' || (t.width || 0) >= 320)?.url ||
+                  item.videoThumbnails?.[0]?.url;
+                return {
+                  id: `invidious-${videoId}`,
+                  title: item.title,
+                  artistName: (item.author || 'Unknown Artist').replace(/\s*-\s*Topic$/i, ''),
+                  albumId: `invidious-${videoId}`,
+                  albumTitle: 'Invidious Audio',
+                  trackNumber: 1,
+                  discNumber: 1,
+                  durationMs:
+                    typeof item.lengthSeconds === 'number' && item.lengthSeconds > 0
+                      ? item.lengthSeconds * 1000
+                      : 0,
+                  previewUrl: streamUrl,
+                  downloadUrl: `${streamUrl}&download=1`,
+                  artworkUrl: thumb,
+                  isPreview: false,
+                  invidiousVideoId: videoId,
+                  sourceType: 'invidious' as const,
+                  fileExtension: 'm4a',
+                };
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+              .slice(0, 24);
+
+            res.json({
+              tracks,
+              sourceLabel: 'Invidious Audio',
+              instance: baseUrl,
+            });
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'unreachable';
+            errors.push(`${new URL(baseUrl).hostname}: ${msg}`);
+          }
+        }
+
+        res.status(502).json({
+          error: `Invidious song search failed (${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}). Try switching instances in Settings.`,
+        });
+        return;
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid Invidious configuration.',
         });
         return;
       }

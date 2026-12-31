@@ -148,20 +148,22 @@ export function PlaylistMixerView({
     setHasSearchedSongs(true);
     try {
       const params = new URLSearchParams({ q: term });
-      const useCustomApi =
-        settings.apiSource === 'kadhan-custom' && Boolean(settings.customApiBaseUrl.trim());
       if (settings.apiSource === 'piped') {
         params.set('mode', 'piped');
         if (settings.pipedInstanceUrl.trim()) {
           params.set('instance', settings.pipedInstanceUrl.trim());
         }
         params.set('failover', settings.pipedAutoFailover ? '1' : '0');
-      } else if (useCustomApi) {
-        params.set('customBase', settings.customApiBaseUrl.trim());
+      } else if (settings.apiSource === 'invidious') {
+        params.set('mode', 'invidious');
+        if (settings.invidiousInstanceUrl.trim()) {
+          params.set('instance', settings.invidiousInstanceUrl.trim());
+        }
+        params.set('failover', settings.invidiousAutoFailover ? '1' : '0');
       }
       const res = await fetch(`/api/search-tracks?${params.toString()}`);
       const parsed = await safeReadJson<{ tracks?: Array<TrackItem & { artworkUrl?: string }>; error?: string }>(res);
-      if (!parsed.isJson && !useCustomApi) {
+      if (!parsed.isJson) {
         const directTracks = await searchTracksDirect(term);
         setSongResults(
           directTracks.map((t) => ({

@@ -16,10 +16,20 @@ import {
   formatTrackFileName,
   sanitizePathSegment,
 } from './archive';
-import { isDirectCorsMediaHost, resolvePipedAudioDirect } from './apiClient';
+import {
+  isDirectCorsMediaHost,
+  resolveInvidiousAudioDirect,
+  resolvePipedAudioDirect,
+} from './apiClient';
 import { embedAudioMetadata } from './audioTagger';
+import {
+  buildInvidiousStreamPath,
+  isInvidiousInstanceUnavailableError,
+} from './invidious';
 import { buildPipedStreamPath, isPipedInstanceUnavailableError } from './piped';
 import { getArchiveZipBlob, getMixerAudioBlob, saveArchiveToLocalStorage } from './storage';
+
+type ExternalAudioProvider = 'piped' | 'invidious';
 
 interface FileTask {
   kind: 'artwork' | 'audio';
@@ -28,6 +38,7 @@ interface FileTask {
   url: string;
   previewFallbackUrl?: string;
   pipedVideoId?: string;
+  invidiousVideoId?: string;
   originArchiveId?: string;
   originZipPath?: string;
   localBlobId?: string;
@@ -39,12 +50,48 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function buildProxyUrl(rawUrl: string, settings: AppSettings): string {
+function buildProxyUrl(rawUrl: string): string {
   const params = new URLSearchParams({ url: rawUrl });
-  if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
-    params.set('customBase', settings.customApiBaseUrl.trim());
-  }
   return `/api/media-proxy?${params.toString()}`;
+}
+
+function getProviderLabel(provider: ExternalAudioProvider): string {
+  return provider === 'invidious' ? 'Invidious' : 'Piped';
+}
+
+function getProviderConfig(provider: ExternalAudioProvider, settings: AppSettings) {
+  if (provider === 'invidious') {
+    return {
+      instanceUrl: settings.invidiousInstanceUrl,
+      autoFailover: settings.invidiousAutoFailover,
+      fallbackToPreview: settings.invidiousFallbackToPreview,
+      label: 'Invidious',
+    };
+  }
+  return {
+    instanceUrl: settings.pipedInstanceUrl,
+    autoFailover: settings.pipedAutoFailover,
+    fallbackToPreview: settings.pipedFallbackToPreview,
+    label: 'Piped',
+  };
+}
+
+function resolveTaskProvider(
+  task: Pick<FileTask, 'pipedVideoId' | 'invidiousVideoId' | 'localBlobId' | 'originArchiveId'>,
+  settings: AppSettings,
+): ExternalAudioProvider | null {
+  if (task.localBlobId) return null;
+  if (task.invidiousVideoId) return 'invidious';
+  if (task.pipedVideoId) return 'piped';
+  if (settings.apiSource === 'invidious') return 'invidious';
+  if (settings.apiSource === 'piped') return 'piped';
+  return null;
+}
+
+function isProviderUnavailableError(provider: ExternalAudioProvider, message: string): boolean {
+  return provider === 'invidious'
+    ? isInvidiousInstanceUnavailableError(message)
+    : isPipedInstanceUnavailableError(message);
 }
 
 function buildCoverProxyUrl(rawUrl: string): string {
@@ -100,8 +147,12 @@ async function fetchBufferWithRetry(
         } catch {
           // Keep HTTP status message
         }
-        const err = new Error(serverMessage) as Error & { isNonJson404?: boolean };
+        const err = new Error(serverMessage) as Error & {
+          isNonJson404?: boolean;
+          httpStatus?: number;
+        };
         err.isNonJson404 = isNonJson404;
+        err.httpStatus = response.status;
         throw err;
       }
       return {
@@ -160,8 +211,9 @@ async function fetchMediaWithDirectFallback(
   }
 }
 
-async function fetchPipedAudioWithDirectFallback(params: {
-  pipedUrl: string;
+async function fetchExternalAudioWithDirectFallback(params: {
+  provider: ExternalAudioProvider;
+  streamUrl: string;
   artist: string;
   title: string;
   durationMs?: number;
@@ -172,38 +224,56 @@ async function fetchPipedAudioWithDirectFallback(params: {
   signal: AbortSignal;
   onRetry: (attempt: number, errorText: string) => void;
 }): Promise<{ buffer: ArrayBuffer; extension?: string; videoId?: string; quality?: string }> {
+  const isInvidious = params.provider === 'invidious';
   try {
     const res = await fetchBufferWithRetry(
-      params.pipedUrl,
+      params.streamUrl,
       params.maxRetries,
       params.signal,
       params.onRetry,
     );
     return {
       buffer: res.buffer,
-      extension: res.headers.get('X-Piped-Extension') || undefined,
-      videoId: res.headers.get('X-Piped-Video-Id') || undefined,
-      quality: res.headers.get('X-Piped-Quality') || undefined,
+      extension:
+        res.headers.get(isInvidious ? 'X-Invidious-Extension' : 'X-Piped-Extension') || undefined,
+      videoId:
+        res.headers.get(isInvidious ? 'X-Invidious-Video-Id' : 'X-Piped-Video-Id') || undefined,
+      quality:
+        res.headers.get(isInvidious ? 'X-Invidious-Quality' : 'X-Piped-Quality') || undefined,
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
+    const typedErr = err as { isNonJson404?: boolean; httpStatus?: number };
     const isMissingRoute =
-      Boolean((err as { isNonJson404?: boolean })?.isNonJson404) ||
+      Boolean(typedErr?.isNonJson404) ||
       (err instanceof Error && err.message.toLowerCase().includes('api endpoint is unavailable'));
-    if (!isMissingRoute) {
+    const shouldTryDirect =
+      isMissingRoute ||
+      (isInvidious && (typedErr?.httpStatus === 403 || typedErr?.httpStatus === 502));
+    if (!shouldTryDirect) {
       throw err;
     }
-    const direct = await resolvePipedAudioDirect({
-      artist: params.artist,
-      title: params.title,
-      durationMs: params.durationMs,
-      videoId: params.videoId,
-      instanceUrl: params.instanceUrl,
-      autoFailover: params.autoFailover,
-      signal: params.signal,
-    });
+    const direct = isInvidious
+      ? await resolveInvidiousAudioDirect({
+          artist: params.artist,
+          title: params.title,
+          durationMs: params.durationMs,
+          videoId: params.videoId,
+          instanceUrl: params.instanceUrl,
+          autoFailover: params.autoFailover,
+          signal: params.signal,
+        })
+      : await resolvePipedAudioDirect({
+          artist: params.artist,
+          title: params.title,
+          durationMs: params.durationMs,
+          videoId: params.videoId,
+          instanceUrl: params.instanceUrl,
+          autoFailover: params.autoFailover,
+          signal: params.signal,
+        });
     const buffer = await fetchWithRetry(direct.streamUrl, 0, params.signal, params.onRetry);
     return {
       buffer,
@@ -348,14 +418,17 @@ export async function runDiscographyZipJob(params: {
         originZipPath?: string;
       };
       const audioUrl = track.downloadUrl || track.previewUrl || '';
-      const usePiped =
+      const useExternalAudio =
         Boolean(track.pipedVideoId) ||
-        (settings.apiSource === 'piped' && !track.localBlobId && !originMeta.originArchiveId);
+        Boolean(track.invidiousVideoId) ||
+        ((settings.apiSource === 'piped' || settings.apiSource === 'invidious') &&
+          !track.localBlobId &&
+          !originMeta.originArchiveId);
       const fileName = formatTrackFileName(track, multiDisc);
       const zipPath = `${rootFolderName}/${album.folderName}/${fileName}`;
       track.zipPath = zipPath;
       if (
-        usePiped ||
+        useExternalAudio ||
         audioUrl ||
         track.localBlobId ||
         (originMeta.originArchiveId && originMeta.originZipPath)
@@ -365,8 +438,14 @@ export async function runDiscographyZipJob(params: {
           albumIndex,
           trackIndex,
           url: audioUrl,
-          previewFallbackUrl: track.previewUrl && !track.previewUrl.startsWith('/api/piped/') ? track.previewUrl : undefined,
+          previewFallbackUrl:
+            track.previewUrl &&
+            !track.previewUrl.startsWith('/api/piped/') &&
+            !track.previewUrl.startsWith('/api/invidious/')
+              ? track.previewUrl
+              : undefined,
           pipedVideoId: track.pipedVideoId,
+          invidiousVideoId: track.invidiousVideoId,
           originArchiveId: originMeta.originArchiveId,
           originZipPath: originMeta.originZipPath,
           localBlobId: track.localBlobId,
@@ -386,7 +465,9 @@ export async function runDiscographyZipJob(params: {
   let audioSavedCount = 0;
   let audioFailedCount = 0;
   let previewFallbackCount = 0;
-  let pipedUnavailableReason: string | null = null;
+  let unavailableReason: string | null = null;
+  let unavailableProvider: ExternalAudioProvider =
+    settings.apiSource === 'invidious' ? 'invidious' : 'piped';
   const totalFiles = tasks.length;
 
   pushLog(`Preparing ${albums.length} ${albums.length === 1 ? 'release' : 'releases'} (${totalFiles} media files)`);
@@ -438,7 +519,121 @@ export async function runDiscographyZipJob(params: {
     return await entry.async('arraybuffer');
   };
 
-  const pipedMaxRetries = settings.pipedAutoFailover ? 0 : Math.min(settings.maxRetries, 1);
+  const runExternalAudioDownload = async (
+    task: FileTask,
+    album: SavedAlbumRecord,
+    provider: ExternalAudioProvider,
+  ): Promise<{
+    buffer: ArrayBuffer;
+    resolvedExt?: string;
+    downloadedProvider?: ExternalAudioProvider;
+    fellBackToPreview: boolean;
+  }> => {
+    const track = album.tracks[task.trackIndex!];
+    const cfg = getProviderConfig(provider, settings);
+    const providerMaxRetries = cfg.autoFailover ? 0 : Math.min(settings.maxRetries, 1);
+    const videoId = provider === 'invidious' ? task.invidiousVideoId : task.pipedVideoId;
+
+    const downloadPreview = async () => {
+      const previewBuffer = await fetchMediaWithDirectFallback(
+        buildProxyUrl(task.previewFallbackUrl!),
+        task.previewFallbackUrl!,
+        settings.maxRetries,
+        signal,
+        (attempt, errText) => {
+          retriedFiles += 1;
+          pushLog(
+            `Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`,
+            'retry',
+          );
+          emitProgress(task.label);
+        },
+      );
+      return {
+        buffer: previewBuffer,
+        fellBackToPreview: true,
+      };
+    };
+
+    if (unavailableReason && unavailableProvider === provider) {
+      if (cfg.fallbackToPreview && task.previewFallbackUrl) {
+        return await downloadPreview();
+      }
+      throw new Error(unavailableReason);
+    }
+
+    const streamUrl =
+      provider === 'invidious'
+        ? buildInvidiousStreamPath({
+            artist: track.artistName || album.artistName || artist.name,
+            title: track.title,
+            durationMs: track.durationMs,
+            videoId,
+            instanceUrl: cfg.instanceUrl,
+            autoFailover: cfg.autoFailover,
+            download: true,
+          })
+        : buildPipedStreamPath({
+            artist: track.artistName || album.artistName || artist.name,
+            title: track.title,
+            durationMs: track.durationMs,
+            videoId,
+            instanceUrl: cfg.instanceUrl,
+            autoFailover: cfg.autoFailover,
+            download: true,
+          });
+
+    try {
+      const res = await fetchExternalAudioWithDirectFallback({
+        provider,
+        streamUrl,
+        artist: track.artistName || album.artistName || artist.name,
+        title: track.title,
+        durationMs: track.durationMs,
+        videoId,
+        instanceUrl: cfg.instanceUrl,
+        autoFailover: cfg.autoFailover,
+        maxRetries: providerMaxRetries,
+        signal,
+        onRetry: (attempt, errText) => {
+          retriedFiles += 1;
+          pushLog(`Retry ${attempt} via ${cfg.label} for ${task.label} (${errText})`, 'retry');
+          emitProgress(task.label);
+        },
+      });
+      if (res.videoId) {
+        if (provider === 'invidious') track.invidiousVideoId = res.videoId;
+        else track.pipedVideoId = res.videoId;
+      }
+      if (res.quality) track.streamQuality = res.quality;
+      return {
+        buffer: res.buffer,
+        resolvedExt: res.extension,
+        downloadedProvider: provider,
+        fellBackToPreview: false,
+      };
+    } catch (providerErr) {
+      if (providerErr instanceof DOMException && providerErr.name === 'AbortError') {
+        throw providerErr;
+      }
+      const reason =
+        providerErr instanceof Error ? providerErr.message : `${cfg.label} unavailable`;
+      if (isProviderUnavailableError(provider, reason) && !unavailableReason) {
+        unavailableReason = reason;
+        unavailableProvider = provider;
+        pushLog(
+          cfg.fallbackToPreview && task.previewFallbackUrl
+            ? `${cfg.label} unavailable (${reason}) — switching remaining tracks to 30s catalog previews`
+            : `${cfg.label} unavailable (${reason})`,
+          'retry',
+        );
+      }
+      if (cfg.fallbackToPreview && task.previewFallbackUrl) {
+        return await downloadPreview();
+      }
+      throw providerErr;
+    }
+  };
 
   const processSingleTask = async (task: FileTask) => {
     if (signal.aborted) {
@@ -451,7 +646,7 @@ export async function runDiscographyZipJob(params: {
     try {
       let buffer: ArrayBuffer;
       let resolvedExt: string | undefined;
-      let downloadedFromPiped = false;
+      let downloadedFromProvider: ExternalAudioProvider | undefined;
       let fellBackToPreview = false;
 
       if (task.kind === 'artwork' && task.url.startsWith('data:image/')) {
@@ -478,90 +673,18 @@ export async function runDiscographyZipJob(params: {
         const localBuffer = await getLocalZipTrackBuffer(task.originArchiveId, task.originZipPath);
         if (localBuffer) {
           buffer = localBuffer;
-        } else if (settings.apiSource === 'piped' && task.trackIndex !== undefined) {
-          const track = album.tracks[task.trackIndex];
-          if (pipedUnavailableReason) {
-            if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
-              buffer = await fetchMediaWithDirectFallback(
-                buildProxyUrl(task.previewFallbackUrl, settings),
-                task.previewFallbackUrl,
-                settings.maxRetries,
-                signal,
-                (attempt, errText) => {
-                  retriedFiles += 1;
-                  pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
-                  emitProgress(task.label);
-                },
-              );
-              fellBackToPreview = true;
-            } else {
-              throw new Error(pipedUnavailableReason);
-            }
-          } else {
-            const pipedUrl = buildPipedStreamPath({
-              artist: track.artistName || album.artistName || artist.name,
-              title: track.title,
-              durationMs: track.durationMs,
-              videoId: task.pipedVideoId,
-              instanceUrl: settings.pipedInstanceUrl,
-              autoFailover: settings.pipedAutoFailover,
-              download: true,
-            });
-            try {
-              const res = await fetchPipedAudioWithDirectFallback({
-                pipedUrl,
-                artist: track.artistName || album.artistName || artist.name,
-                title: track.title,
-                durationMs: track.durationMs,
-                videoId: task.pipedVideoId,
-                instanceUrl: settings.pipedInstanceUrl,
-                autoFailover: settings.pipedAutoFailover,
-                maxRetries: pipedMaxRetries,
-                signal,
-                onRetry: (attempt, errText) => {
-                  retriedFiles += 1;
-                  pushLog(`Retry ${attempt} via Piped for ${task.label} (${errText})`, 'retry');
-                  emitProgress(task.label);
-                },
-              });
-              buffer = res.buffer;
-              resolvedExt = res.extension;
-              downloadedFromPiped = true;
-            } catch (pipedErr) {
-              if (pipedErr instanceof DOMException && pipedErr.name === 'AbortError') {
-                throw pipedErr;
-              }
-              const reason = pipedErr instanceof Error ? pipedErr.message : 'Piped unavailable';
-              if (isPipedInstanceUnavailableError(reason) && !pipedUnavailableReason) {
-                pipedUnavailableReason = reason;
-                pushLog(
-                  settings.pipedFallbackToPreview && task.previewFallbackUrl
-                    ? `Piped unavailable (${reason}) — switching remaining tracks to 30s catalog previews`
-                    : `Piped unavailable (${reason})`,
-                  'retry',
-                );
-              }
-              if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
-                buffer = await fetchMediaWithDirectFallback(
-                  buildProxyUrl(task.previewFallbackUrl, settings),
-                  task.previewFallbackUrl,
-                  settings.maxRetries,
-                  signal,
-                  (attempt, errText) => {
-                    retriedFiles += 1;
-                    pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
-                    emitProgress(task.label);
-                  },
-                );
-                fellBackToPreview = true;
-              } else {
-                throw pipedErr;
-              }
-            }
-          }
+        } else if (
+          (settings.apiSource === 'piped' || settings.apiSource === 'invidious') &&
+          task.trackIndex !== undefined
+        ) {
+          const result = await runExternalAudioDownload(task, album, settings.apiSource);
+          buffer = result.buffer;
+          resolvedExt = result.resolvedExt;
+          downloadedFromProvider = result.downloadedProvider;
+          fellBackToPreview = result.fellBackToPreview;
         } else if (task.url) {
           buffer = await fetchMediaWithDirectFallback(
-            buildProxyUrl(task.url, settings),
+            buildProxyUrl(task.url),
             task.url,
             settings.maxRetries,
             signal,
@@ -574,95 +697,16 @@ export async function runDiscographyZipJob(params: {
         } else {
           throw new Error('Local track file not found');
         }
-      } else if (
-        task.trackIndex !== undefined &&
-        (Boolean(task.pipedVideoId) || settings.apiSource === 'piped')
-      ) {
-        const track = album.tracks[task.trackIndex];
-        if (pipedUnavailableReason) {
-          if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
-            buffer = await fetchMediaWithDirectFallback(
-              buildProxyUrl(task.previewFallbackUrl, settings),
-              task.previewFallbackUrl,
-              settings.maxRetries,
-              signal,
-              (attempt, errText) => {
-                retriedFiles += 1;
-                pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
-                emitProgress(task.label);
-              },
-            );
-            fellBackToPreview = true;
-          } else {
-            throw new Error(pipedUnavailableReason);
-          }
-        } else {
-          const pipedUrl = buildPipedStreamPath({
-            artist: track.artistName || album.artistName || artist.name,
-            title: track.title,
-            durationMs: track.durationMs,
-            videoId: task.pipedVideoId,
-            instanceUrl: settings.pipedInstanceUrl,
-            autoFailover: settings.pipedAutoFailover,
-            download: true,
-          });
-          try {
-            const res = await fetchPipedAudioWithDirectFallback({
-              pipedUrl,
-              artist: track.artistName || album.artistName || artist.name,
-              title: track.title,
-              durationMs: track.durationMs,
-              videoId: task.pipedVideoId,
-              instanceUrl: settings.pipedInstanceUrl,
-              autoFailover: settings.pipedAutoFailover,
-              maxRetries: pipedMaxRetries,
-              signal,
-              onRetry: (attempt, errText) => {
-                retriedFiles += 1;
-                pushLog(`Retry ${attempt} via Piped for ${task.label} (${errText})`, 'retry');
-                emitProgress(task.label);
-              },
-            });
-            buffer = res.buffer;
-            resolvedExt = res.extension;
-            if (res.videoId) track.pipedVideoId = res.videoId;
-            if (res.quality) track.streamQuality = res.quality;
-            downloadedFromPiped = true;
-          } catch (pipedErr) {
-            if (pipedErr instanceof DOMException && pipedErr.name === 'AbortError') {
-              throw pipedErr;
-            }
-            const reason = pipedErr instanceof Error ? pipedErr.message : 'Piped unavailable';
-            if (isPipedInstanceUnavailableError(reason) && !pipedUnavailableReason) {
-              pipedUnavailableReason = reason;
-              pushLog(
-                settings.pipedFallbackToPreview && task.previewFallbackUrl
-                  ? `Piped unavailable (${reason}) — switching remaining tracks to 30s catalog previews`
-                  : `Piped unavailable (${reason})`,
-                'retry',
-              );
-            }
-            if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
-              buffer = await fetchMediaWithDirectFallback(
-                buildProxyUrl(task.previewFallbackUrl, settings),
-                task.previewFallbackUrl,
-                settings.maxRetries,
-                signal,
-                (attempt, errText) => {
-                  retriedFiles += 1;
-                  pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
-                  emitProgress(task.label);
-                },
-              );
-              fellBackToPreview = true;
-            } else {
-              throw pipedErr;
-            }
-          }
-        }
+      } else if (task.trackIndex !== undefined && resolveTaskProvider(task, settings)) {
+        const provider = resolveTaskProvider(task, settings)!;
+        const result = await runExternalAudioDownload(task, album, provider);
+        buffer = result.buffer;
+        resolvedExt = result.resolvedExt;
+        downloadedFromProvider = result.downloadedProvider;
+        fellBackToPreview = result.fellBackToPreview;
       } else {
         buffer = await fetchMediaWithDirectFallback(
-          buildProxyUrl(task.url, settings),
+          buildProxyUrl(task.url),
           task.url,
           settings.maxRetries,
           signal,
@@ -684,9 +728,9 @@ export async function runDiscographyZipJob(params: {
         }
       } else if (task.trackIndex !== undefined) {
         const track = album.tracks[task.trackIndex];
-        if (downloadedFromPiped) {
+        if (downloadedFromProvider) {
           track.isPreview = false;
-          track.sourceType = 'piped';
+          track.sourceType = downloadedFromProvider;
           if (resolvedExt && /^[a-z0-9]{2,5}$/i.test(resolvedExt)) {
             track.fileExtension = resolvedExt.toLowerCase();
           }
@@ -777,35 +821,45 @@ export async function runDiscographyZipJob(params: {
   // Download album artwork first so every audio file can embed its cover art immediately
   await runBatch(artworkTasks);
   if (audioTasks.length > 0) {
+    const activeProvider: ExternalAudioProvider | null =
+      settings.apiSource === 'invidious'
+        ? 'invidious'
+        : settings.apiSource === 'piped'
+          ? 'piped'
+          : null;
     onUpdate({
-      phaseLabel:
-        settings.apiSource === 'piped'
-          ? 'Resolving & downloading full tracks via Piped'
-          : settings.embedAudioTags
-            ? 'Downloading & tagging tracks for iTunes'
-            : 'Downloading tracks',
+      phaseLabel: activeProvider
+        ? `Resolving & downloading full tracks via ${getProviderLabel(activeProvider)}`
+        : settings.embedAudioTags
+          ? 'Downloading & tagging tracks for iTunes'
+          : 'Downloading tracks',
     });
 
-    const firstPipedIndex = audioTasks.findIndex(
-      (t) => !t.localBlobId && !t.originArchiveId && (Boolean(t.pipedVideoId) || settings.apiSource === 'piped'),
+    const firstExternalIndex = audioTasks.findIndex(
+      (t) => !t.localBlobId && !t.originArchiveId && Boolean(resolveTaskProvider(t, settings)),
     );
 
-    if (firstPipedIndex >= 0) {
-      // Probe Piped with the first track before spawning concurrent workers
-      const firstPipedTask = audioTasks[firstPipedIndex];
-      await processSingleTask(firstPipedTask);
+    if (firstExternalIndex >= 0) {
+      // Probe the external audio provider with the first track before spawning concurrent workers
+      const firstExternalTask = audioTasks[firstExternalIndex];
+      const probeProvider = resolveTaskProvider(firstExternalTask, settings)!;
+      const probeCfg = getProviderConfig(probeProvider, settings);
+      await processSingleTask(firstExternalTask);
 
-      const remaining = audioTasks.filter((_, idx) => idx !== firstPipedIndex);
-      if (pipedUnavailableReason && !settings.pipedFallbackToPreview) {
+      const remaining = audioTasks.filter((_, idx) => idx !== firstExternalIndex);
+      if (unavailableReason && !probeCfg.fallbackToPreview) {
         onUpdate({ logs: [...logs] });
+        const failedLabel = getProviderLabel(unavailableProvider);
         throw new Error(
           hasPreviewCandidates
-            ? `No audio files could be downloaded because Piped is currently unavailable (${pipedUnavailableReason}). Click "Download 30s Previews" to save playable tracks, or configure a working Piped instance in Settings.`
-            : `No audio files could be downloaded because Piped is currently unavailable (${pipedUnavailableReason}). Configure a working Piped instance in Settings and retry.`,
+            ? `No audio files could be downloaded because ${failedLabel} is currently unavailable (${unavailableReason}). Click "Download 30s Previews" to save playable tracks, or configure a working ${failedLabel} instance in Settings.`
+            : `No audio files could be downloaded because ${failedLabel} is currently unavailable (${unavailableReason}). Configure a working ${failedLabel} instance in Settings and retry.`,
         );
       }
-      if (pipedUnavailableReason && settings.pipedFallbackToPreview) {
-        onUpdate({ phaseLabel: 'Downloading 30s catalog previews (Piped unavailable)' });
+      if (unavailableReason && probeCfg.fallbackToPreview) {
+        onUpdate({
+          phaseLabel: `Downloading 30s catalog previews (${getProviderLabel(unavailableProvider)} unavailable)`,
+        });
       }
       await runBatch(remaining);
     } else {
@@ -889,8 +943,9 @@ export async function runDiscographyZipJob(params: {
   }
 
   if (audioTasks.length > 0 && audioSavedCount === 0) {
-    const baseReason = pipedUnavailableReason
-      ? `Piped is currently unavailable (${pipedUnavailableReason}).`
+    const failedLabel = getProviderLabel(unavailableProvider);
+    const baseReason = unavailableReason
+      ? `${failedLabel} is currently unavailable (${unavailableReason}).`
       : 'None of the audio tracks could be fetched from the selected source.';
     onUpdate({
       audioTotalCount: audioTasks.length,
@@ -959,18 +1014,19 @@ export async function runDiscographyZipJob(params: {
       ? 'Open Music Catalog (30s Previews)'
       : sourceLabel;
 
+  const unavailableLabel = getProviderLabel(unavailableProvider);
   const completionPhaseLabel =
     audioFailedCount > 0
       ? 'Saved with skipped tracks'
       : usedPreviewFallback
         ? previewFallbackCount === totalAudioFiles
-          ? 'Saved 30s previews (Piped unavailable)'
+          ? `Saved 30s previews (${unavailableLabel} unavailable)`
           : 'Saved (mixed full audio & 30s previews)'
         : 'Saved to local storage';
 
   const completionNotice =
-    usedPreviewFallback && pipedUnavailableReason
-      ? `Piped was unavailable, so ${previewFallbackCount} playable 30s catalog preview ${previewFallbackCount === 1 ? 'track was' : 'tracks were'} saved instead. Add a working Piped instance in Settings for full-length songs.`
+    usedPreviewFallback && unavailableReason
+      ? `${unavailableLabel} was unavailable, so ${previewFallbackCount} playable 30s catalog preview ${previewFallbackCount === 1 ? 'track was' : 'tracks were'} saved instead. Add a working ${unavailableLabel} instance in Settings for full-length songs.`
       : audioFailedCount > 0
         ? `${audioFailedCount} of ${audioTasks.length} audio tracks could not be downloaded.`
         : undefined;

@@ -4,10 +4,16 @@ import type {
   AppSettings,
   CompressionLevel,
   FolderTemplate,
+  InvidiousInstanceInfo,
   PipedInstanceInfo,
 } from '../types/music';
-import { safeReadJson, testPipedInstanceDirect } from '../utils/apiClient';
+import {
+  safeReadJson,
+  testInvidiousInstanceDirect,
+  testPipedInstanceDirect,
+} from '../utils/apiClient';
 import { formatBytes, validateCustomApiUrl } from '../utils/archive';
+import { DEFAULT_INVIDIOUS_INSTANCES } from '../utils/invidious';
 import { DEFAULT_PIPED_INSTANCES } from '../utils/piped';
 import { estimateStorageUsage } from '../utils/storage';
 
@@ -39,6 +45,9 @@ export function SettingsModal({
     quotaBytes: 0,
   });
   const [pipedInstances, setPipedInstances] = useState<PipedInstanceInfo[]>(DEFAULT_PIPED_INSTANCES);
+  const [invidiousInstances, setInvidiousInstances] = useState<InvidiousInstanceInfo[]>(
+    DEFAULT_INVIDIOUS_INSTANCES,
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -51,6 +60,16 @@ export function SettingsModal({
       .then((parsed) => {
         if (parsed?.data?.instances && parsed.data.instances.length > 0) {
           setPipedInstances(parsed.data.instances);
+        }
+      })
+      .catch(() => {
+        // Keep built-in default instance list
+      });
+    void fetch('/api/invidious/instances')
+      .then((res) => (res.ok ? safeReadJson<{ instances?: InvidiousInstanceInfo[] }>(res) : null))
+      .then((parsed) => {
+        if (parsed?.data?.instances && parsed.data.instances.length > 0) {
+          setInvidiousInstances(parsed.data.instances);
         }
       })
       .catch(() => {
@@ -69,7 +88,7 @@ export function SettingsModal({
   const handleTestEndpoint = async () => {
     setTestResult(null);
     const targetUrl =
-      draft.apiSource === 'piped' ? draft.pipedInstanceUrl : draft.customApiBaseUrl;
+      draft.apiSource === 'piped' ? draft.pipedInstanceUrl : draft.invidiousInstanceUrl;
     const check = validateCustomApiUrl(targetUrl);
     if (!check.valid || !check.normalized) {
       setUrlError(check.error || 'Enter a valid URL.');
@@ -78,17 +97,27 @@ export function SettingsModal({
     setUrlError(null);
     setTesting(true);
     try {
-      const endpoint = draft.apiSource === 'piped' ? '/api/piped/test' : '/api/test-endpoint';
+      const endpoint = draft.apiSource === 'piped' ? '/api/piped/test' : '/api/invidious/test';
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ baseUrl: check.normalized }),
       });
       const parsed = await safeReadJson<{ ok?: boolean; message?: string; error?: string }>(res);
-      if (!parsed.isJson && res.status === 404 && draft.apiSource === 'piped') {
-        const directResult = await testPipedInstanceDirect(check.normalized);
+      if (!parsed.isJson && res.status === 404) {
+        const directResult =
+          draft.apiSource === 'piped'
+            ? await testPipedInstanceDirect(check.normalized)
+            : await testInvidiousInstanceDirect(check.normalized);
         setTestResult(directResult);
         return;
+      }
+      if (draft.apiSource === 'invidious' && !parsed.data?.ok) {
+        const directResult = await testInvidiousInstanceDirect(check.normalized);
+        if (directResult.ok) {
+          setTestResult(directResult);
+          return;
+        }
       }
       setTestResult({
         ok: Boolean(parsed.data?.ok),
@@ -114,13 +143,13 @@ export function SettingsModal({
         return;
       }
       onSave({ ...draft, pipedInstanceUrl: check.normalized });
-    } else if (draft.apiSource === 'kadhan-custom') {
-      const check = validateCustomApiUrl(draft.customApiBaseUrl);
+    } else if (draft.apiSource === 'invidious') {
+      const check = validateCustomApiUrl(draft.invidiousInstanceUrl);
       if (!check.valid || !check.normalized) {
-        setUrlError(check.error || 'Enter a valid Kadhan Rocks API URL.');
+        setUrlError(check.error || 'Enter a valid Invidious instance URL.');
         return;
       }
-      onSave({ ...draft, customApiBaseUrl: check.normalized });
+      onSave({ ...draft, invidiousInstanceUrl: check.normalized });
     } else {
       onSave(draft);
     }
@@ -200,19 +229,19 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={() => {
-                  setDraft((d) => ({ ...d, apiSource: 'kadhan-custom' }));
+                  setDraft((d) => ({ ...d, apiSource: 'invidious' }));
                   setUrlError(null);
                   setTestResult(null);
                 }}
                 className={`rounded-lg border p-3 text-left transition-colors ${
-                  draft.apiSource === 'kadhan-custom'
+                  draft.apiSource === 'invidious'
                     ? 'border-[#D99B26] bg-[#D99B26]/10'
                     : 'border-white/10 bg-[#101215] hover:border-white/20'
                 }`}
               >
-                <p className="text-sm font-semibold text-[#F3F4F6]">Custom API</p>
+                <p className="text-sm font-semibold text-[#F3F4F6]">Invidious Audio</p>
                 <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                  Your own REST API base URL
+                  Full-song streams via Invidious
                 </p>
               </button>
             </div>
@@ -323,37 +352,68 @@ export function SettingsModal({
                   Discography metadata and artwork come from the Open Music Catalog, while full-length audio streams and ZIP downloads are resolved via your Piped API instance (preferring M4A for embedded cover art &amp; iTunes tags). Public Piped instances frequently go offline or return HTTP 502/525. When fallback is enabled, downloads automatically save playable 30s catalog previews instead of empty folders. For reliable full-length songs, paste a working or self-hosted Piped URL and verify it with Test Instance.
                 </p>
               </div>
-            ) : draft.apiSource === 'kadhan-custom' ? (
-              <div className="space-y-2 pt-1">
-                <label htmlFor="custom-api-url" className="block text-xs font-medium text-[#D1D5DB]">
-                  Base URL (expects /search, /search/tracks &amp; /artist/:id/discography)
-                </label>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <input
-                    id="custom-api-url"
-                    type="url"
-                    value={draft.customApiBaseUrl}
+            ) : draft.apiSource === 'invidious' ? (
+              <div className="space-y-3 pt-1">
+                <div className="space-y-1.5">
+                  <label htmlFor="invidious-preset-select" className="block text-xs font-medium text-[#D1D5DB]">
+                    Public Invidious instance preset
+                  </label>
+                  <select
+                    id="invidious-preset-select"
+                    value={
+                      invidiousInstances.some((i) => i.apiUrl === draft.invidiousInstanceUrl)
+                        ? draft.invidiousInstanceUrl
+                        : '__custom__'
+                    }
                     onChange={(e) => {
-                      setDraft((d) => ({ ...d, customApiBaseUrl: e.target.value }));
-                      setUrlError(null);
-                      setTestResult(null);
+                      const val = e.target.value;
+                      if (val !== '__custom__') {
+                        setDraft((d) => ({ ...d, invidiousInstanceUrl: val }));
+                        setUrlError(null);
+                        setTestResult(null);
+                      }
                     }}
-                    placeholder="https://api.yourdomain.com"
-                    className="flex-1 rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] placeholder-[#6B7280] focus:border-[#D99B26] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleTestEndpoint}
-                    disabled={testing}
-                    className="inline-flex h-10 whitespace-nowrap items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#101215] px-3.5 text-xs font-medium text-[#E5E7EB] hover:bg-white/5 disabled:opacity-50"
+                    className="w-full rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] focus:border-[#D99B26] focus:outline-none"
                   >
-                    {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                    <span>Test Connection</span>
-                  </button>
+                    {invidiousInstances.map((inst) => (
+                      <option key={inst.apiUrl} value={inst.apiUrl}>
+                        {inst.name} — {inst.apiUrl}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom self-hosted Invidious URL</option>
+                  </select>
                 </div>
-                {urlError ? (
-                  <p className="text-xs text-[#F87171]">{urlError}</p>
-                ) : null}
+
+                <div className="space-y-1.5">
+                  <label htmlFor="invidious-api-url" className="block text-xs font-medium text-[#D1D5DB]">
+                    Invidious instance URL
+                  </label>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      id="invidious-api-url"
+                      type="url"
+                      value={draft.invidiousInstanceUrl}
+                      onChange={(e) => {
+                        setDraft((d) => ({ ...d, invidiousInstanceUrl: e.target.value }));
+                        setUrlError(null);
+                        setTestResult(null);
+                      }}
+                      placeholder="https://invidious.tiekoetter.com"
+                      className="flex-1 rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] placeholder-[#6B7280] focus:border-[#D99B26] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleTestEndpoint}
+                      disabled={testing}
+                      className="inline-flex h-10 whitespace-nowrap items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#101215] px-3.5 text-xs font-medium text-[#E5E7EB] hover:bg-white/5 disabled:opacity-50"
+                    >
+                      {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      <span>Test Instance</span>
+                    </button>
+                  </div>
+                </div>
+
+                {urlError ? <p className="text-xs text-[#F87171]">{urlError}</p> : null}
                 {testResult ? (
                   <p
                     className={`flex items-center gap-1.5 text-xs ${
@@ -368,10 +428,39 @@ export function SettingsModal({
                     <span>{testResult.message}</span>
                   </p>
                 ) : null}
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-white/8 bg-[#101215] px-3 py-2 text-xs text-[#E5E7EB]">
+                    <input
+                      type="checkbox"
+                      checked={draft.invidiousAutoFailover}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, invidiousAutoFailover: e.target.checked }))
+                      }
+                      className="h-4 w-4 rounded border-white/20 bg-transparent accent-[#D99B26]"
+                    />
+                    <span>Auto-failover across public instances</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-white/8 bg-[#101215] px-3 py-2 text-xs text-[#E5E7EB]">
+                    <input
+                      type="checkbox"
+                      checked={draft.invidiousFallbackToPreview}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, invidiousFallbackToPreview: e.target.checked }))
+                      }
+                      className="h-4 w-4 rounded border-white/20 bg-transparent accent-[#D99B26]"
+                    />
+                    <span>Fall back to 30s preview if Invidious fails</span>
+                  </label>
+                </div>
+
+                <p className="text-xs leading-relaxed text-[#6B7280]">
+                  Discography metadata and artwork come from the Open Music Catalog, while full-length audio streams and ZIP downloads are resolved via your Invidious instance (defaulting to <span className="font-mono">invidious.tiekoetter.com</span>). Public Invidious instances sometimes restrict automated/cloud requests or disable API access—try Test Instance or paste your own self-hosted URL if needed.
+                </p>
               </div>
             ) : (
               <p className="text-xs leading-relaxed text-[#6B7280]">
-                The built-in Open Music Catalog only supplies 30-second previews (not full songs). Switch to Piped Full Audio above, connect your own API, or upload your own .m4a/.mp3 files in Playlist Mixer.
+                The built-in Open Music Catalog only supplies 30-second previews (not full songs). Switch to Piped Full Audio or Invidious Audio above, or upload your own .m4a/.mp3 files in Playlist Mixer.
               </p>
             )}
           </section>

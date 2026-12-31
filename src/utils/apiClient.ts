@@ -15,6 +15,15 @@ import {
   type PipedAudioStream,
   type PipedSearchItem,
 } from './piped';
+import {
+  DEFAULT_INVIDIOUS_INSTANCES,
+  DEFAULT_INVIDIOUS_INSTANCE_URL,
+  extractInvidiousVideoId,
+  pickBestInvidiousAudioStream,
+  scoreInvidiousSearchCandidate,
+  type InvidiousAdaptiveFormat,
+  type InvidiousSearchItem,
+} from './invidious';
 
 export interface SafeJsonResult<T> {
   ok: boolean;
@@ -263,6 +272,166 @@ export async function resolvePipedAudioDirect(params: {
 
   throw new Error(
     `Could not reach a working Piped instance (${errors.slice(0, 3).join('; ')}${
+      errors.length > 3 ? '; ...' : ''
+    }).`,
+  );
+}
+
+export async function testInvidiousInstanceDirect(
+  baseUrl: string,
+): Promise<{ ok: boolean; message: string }> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(
+      `${baseUrl}/api/v1/search?q=${encodeURIComponent('daft punk')}&type=video`,
+      { signal: controller.signal, headers: { Accept: 'application/json' } },
+    );
+    const latency = Date.now() - startedAt;
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: `Instance responded with HTTP ${res.status} (${latency} ms). Try another Invidious instance.`,
+      };
+    }
+    const parsed = await safeReadJson<unknown[]>(res);
+    if (!parsed.isJson || !Array.isArray(parsed.data)) {
+      return {
+        ok: false,
+        message: 'Instance responded, but did not return Invidious API JSON results.',
+      };
+    }
+    return {
+      ok: true,
+      message: `Connected directly (${latency} ms · ${parsed.data.length} results). Playback and downloads will connect directly to this instance.`,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof DOMException && err.name === 'AbortError'
+        ? 'Timed out after 7 seconds.'
+        : err instanceof Error
+          ? err.message
+          : 'Unreachable from browser (network or CORS blocked).';
+    return { ok: false, message: `Could not reach Invidious instance: ${msg}` };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function resolveInvidiousAudioDirect(params: {
+  artist?: string;
+  title?: string;
+  durationMs?: number;
+  videoId?: string;
+  instanceUrl?: string;
+  autoFailover?: boolean;
+  signal?: AbortSignal;
+}): Promise<DirectPipedResolvedAudio> {
+  const preferredRaw = (params.instanceUrl || DEFAULT_INVIDIOUS_INSTANCE_URL).trim();
+  const preferredCheck = validateCustomApiUrl(preferredRaw);
+  const candidates: string[] = [];
+  if (preferredCheck.valid && preferredCheck.normalized) {
+    candidates.push(preferredCheck.normalized);
+  }
+  if (params.autoFailover !== false) {
+    for (const inst of DEFAULT_INVIDIOUS_INSTANCES) {
+      if (!candidates.includes(inst.apiUrl)) {
+        candidates.push(inst.apiUrl);
+      }
+      if (candidates.length >= 6) break;
+    }
+  }
+  if (candidates.length === 0) {
+    throw new Error('No valid Invidious API instance URL configured.');
+  }
+
+  const fetchJsonShort = async <T>(url: string): Promise<T> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    const onAbort = () => controller.abort();
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as T;
+    } finally {
+      window.clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onAbort);
+    }
+  };
+
+  const errors: string[] = [];
+  const searchQuery = [params.artist || '', params.title || ''].join(' ').trim();
+
+  for (const baseUrl of candidates) {
+    if (params.signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+    try {
+      let videoId = params.videoId?.trim() || '';
+      if (!videoId) {
+        if (!searchQuery) throw new Error('Missing track title or artist.');
+        const items = await fetchJsonShort<InvidiousSearchItem[]>(
+          `${baseUrl}/api/v1/search?q=${encodeURIComponent(searchQuery)}&type=video`,
+        );
+        let bestId = '';
+        let bestScore = -Infinity;
+        for (const item of Array.isArray(items) ? items : []) {
+          const score = scoreInvidiousSearchCandidate(item, {
+            artist: params.artist || '',
+            title: params.title || '',
+            durationMs: params.durationMs,
+          });
+          const cid = extractInvidiousVideoId(item);
+          if (cid && score > bestScore) {
+            bestScore = score;
+            bestId = cid;
+          }
+        }
+        if (!bestId || bestScore < 10) throw new Error('No matching track found');
+        videoId = bestId;
+      }
+
+      const streamData = await fetchJsonShort<{ adaptiveFormats?: InvidiousAdaptiveFormat[] }>(
+        `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`,
+      );
+      const selected = pickBestInvidiousAudioStream(streamData?.adaptiveFormats || []);
+      if (!selected) throw new Error('No playable audio stream returned');
+      return {
+        streamUrl: selected.url,
+        mimeType: selected.mimeType,
+        fileExtension: selected.fileExtension,
+        quality: selected.quality,
+        videoId,
+        instanceUrl: baseUrl,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError' && params.signal?.aborted) {
+        throw err;
+      }
+      const host = (() => {
+        try {
+          return new URL(baseUrl).hostname;
+        } catch {
+          return baseUrl;
+        }
+      })();
+      const msg =
+        err instanceof DOMException && err.name === 'AbortError'
+          ? 'timed out'
+          : err instanceof Error
+            ? err.message
+            : 'unreachable';
+      errors.push(`${host}: ${msg}`);
+    }
+  }
+
+  throw new Error(
+    `Could not reach a working Invidious instance (${errors.slice(0, 3).join('; ')}${
       errors.length > 3 ? '; ...' : ''
     }).`,
   );

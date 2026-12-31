@@ -268,7 +268,7 @@ export function DownloadsView({
                               onClick={onOpenSettings}
                               className="inline-flex whitespace-nowrap items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-[#9CA3AF] transition-colors hover:bg-white/5 hover:text-[#F3F4F6]"
                             >
-                              <span>Configure Piped</span>
+                              <span>Audio Settings</span>
                             </button>
                           ) : null}
                         </>

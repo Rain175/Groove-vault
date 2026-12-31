@@ -10,7 +10,11 @@ import {
   X,
 } from 'lucide-react';
 import type { AppSettings, NowPlayingTrack } from '../types/music';
-import { resolvePipedAudioDirect, safeReadJson } from '../utils/apiClient';
+import {
+  resolveInvidiousAudioDirect,
+  resolvePipedAudioDirect,
+  safeReadJson,
+} from '../utils/apiClient';
 import { formatDuration } from '../utils/archive';
 import { getMixerAudioBlob } from '../utils/storage';
 import { extractFileFromSavedArchive } from '../utils/zipDownloader';
@@ -38,6 +42,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
   const [streamLabel, setStreamLabel] = useState<string>('');
   const [previewFallbackUrl, setPreviewFallbackUrl] = useState<string>('');
   const [manualPreviewUrl, setManualPreviewUrl] = useState<string>('');
+  const [fallbackProviderLabel, setFallbackProviderLabel] = useState<string>('Piped');
 
   useEffect(() => {
     let active = true;
@@ -48,6 +53,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
     setStreamLabel('');
     setPreviewFallbackUrl('');
     setManualPreviewUrl('');
+    setFallbackProviderLabel('Piped');
 
     if (blobUrlRef.current) {
       URL.revokeObjectURL(blobUrlRef.current);
@@ -92,7 +98,8 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
             setStreamLabel(
               nowPlaying.track.isPreview
                 ? 'Local ZIP (30s Preview)'
-                : nowPlaying.track.sourceType === 'piped'
+                : nowPlaying.track.sourceType === 'piped' ||
+                    nowPlaying.track.sourceType === 'invidious'
                   ? 'Local ZIP (Full)'
                   : 'Local ZIP',
             );
@@ -102,18 +109,40 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
         }
 
         const directPreview =
-          nowPlaying.track.previewUrl && !nowPlaying.track.previewUrl.startsWith('/api/piped/')
+          nowPlaying.track.previewUrl &&
+          !nowPlaying.track.previewUrl.startsWith('/api/piped/') &&
+          !nowPlaying.track.previewUrl.startsWith('/api/invidious/')
             ? nowPlaying.track.previewUrl
             : '';
 
+        const shouldUseInvidious =
+          Boolean(nowPlaying.track.invidiousVideoId) ||
+          (!nowPlaying.track.pipedVideoId && settings.apiSource === 'invidious');
         const shouldUsePiped =
-          Boolean(nowPlaying.track.pipedVideoId) || settings.apiSource === 'piped';
+          !shouldUseInvidious &&
+          (Boolean(nowPlaying.track.pipedVideoId) || settings.apiSource === 'piped');
 
-        if (shouldUsePiped) {
-          setStreamLabel('Resolving via Piped...');
+        if (shouldUseInvidious || shouldUsePiped) {
+          const isInvidious = shouldUseInvidious;
+          const providerLabel = isInvidious ? 'Invidious' : 'Piped';
+          const videoId = isInvidious
+            ? nowPlaying.track.invidiousVideoId
+            : nowPlaying.track.pipedVideoId;
+          const instanceUrl = isInvidious
+            ? settings.invidiousInstanceUrl
+            : settings.pipedInstanceUrl;
+          const autoFailover = isInvidious
+            ? settings.invidiousAutoFailover
+            : settings.pipedAutoFailover;
+          const fallbackToPreview = isInvidious
+            ? settings.invidiousFallbackToPreview
+            : settings.pipedFallbackToPreview;
+
+          setFallbackProviderLabel(providerLabel);
+          setStreamLabel(`Resolving via ${providerLabel}...`);
           const params = new URLSearchParams();
-          if (nowPlaying.track.pipedVideoId) {
-            params.set('videoId', nowPlaying.track.pipedVideoId);
+          if (videoId) {
+            params.set('videoId', videoId);
           } else {
             params.set('artist', nowPlaying.track.artistName || nowPlaying.album.artistName || '');
             params.set('title', nowPlaying.track.title);
@@ -121,13 +150,15 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
               params.set('durationMs', String(Math.round(nowPlaying.track.durationMs)));
             }
           }
-          if (settings.pipedInstanceUrl.trim()) {
-            params.set('instance', settings.pipedInstanceUrl.trim());
+          if (instanceUrl.trim()) {
+            params.set('instance', instanceUrl.trim());
           }
-          params.set('failover', settings.pipedAutoFailover ? '1' : '0');
+          params.set('failover', autoFailover ? '1' : '0');
+
+          const resolveEndpoint = isInvidious ? '/api/invidious/resolve' : '/api/piped/resolve';
 
           try {
-            const res = await fetch(`/api/piped/resolve?${params.toString()}`, {
+            const res = await fetch(`${resolveEndpoint}?${params.toString()}`, {
               signal: controller.signal,
             });
             const parsed = await safeReadJson<{
@@ -138,55 +169,68 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
               error?: string;
             }>(res);
             if (!parsed.ok || !parsed.data?.proxyUrl) {
-              if (!parsed.isJson && res.status === 404) {
-                const direct = await resolvePipedAudioDirect({
-                  artist: nowPlaying.track.artistName || nowPlaying.album.artistName || '',
-                  title: nowPlaying.track.title,
-                  durationMs: nowPlaying.track.durationMs,
-                  videoId: nowPlaying.track.pipedVideoId,
-                  instanceUrl: settings.pipedInstanceUrl,
-                  autoFailover: settings.pipedAutoFailover,
-                  signal: controller.signal,
-                });
+              const shouldTryDirect =
+                (!parsed.isJson && res.status === 404) ||
+                (isInvidious && (res.status === 403 || res.status === 502));
+              if (shouldTryDirect) {
+                const direct = isInvidious
+                  ? await resolveInvidiousAudioDirect({
+                      artist: nowPlaying.track.artistName || nowPlaying.album.artistName || '',
+                      title: nowPlaying.track.title,
+                      durationMs: nowPlaying.track.durationMs,
+                      videoId,
+                      instanceUrl,
+                      autoFailover,
+                      signal: controller.signal,
+                    })
+                  : await resolvePipedAudioDirect({
+                      artist: nowPlaying.track.artistName || nowPlaying.album.artistName || '',
+                      title: nowPlaying.track.title,
+                      durationMs: nowPlaying.track.durationMs,
+                      videoId,
+                      instanceUrl,
+                      autoFailover,
+                      signal: controller.signal,
+                    });
                 if (active) {
-                  setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');
+                  setPreviewFallbackUrl(fallbackToPreview ? directPreview : '');
                   setManualPreviewUrl(directPreview);
                   setResolvedUrl(direct.streamUrl);
                   setStreamLabel(
                     direct.quality
-                      ? `Full Audio · ${direct.quality} (Piped)`
-                      : 'Full Audio (Piped)',
+                      ? `Full Audio · ${direct.quality} (${providerLabel})`
+                      : `Full Audio (${providerLabel})`,
                   );
                 }
                 return;
               }
-              throw new Error(parsed.error || `Piped resolve failed (${res.status}).`);
+              throw new Error(parsed.error || `${providerLabel} resolve failed (${res.status}).`);
             }
             if (active) {
-              setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');
+              setPreviewFallbackUrl(fallbackToPreview ? directPreview : '');
               setManualPreviewUrl(directPreview);
               setResolvedUrl(parsed.data.proxyUrl);
               setStreamLabel(
                 parsed.data.quality
-                  ? `Full Audio · ${parsed.data.quality} (Piped)`
-                  : 'Full Audio (Piped)',
+                  ? `Full Audio · ${parsed.data.quality} (${providerLabel})`
+                  : `Full Audio (${providerLabel})`,
               );
             }
             return;
           } catch (err) {
             if (err instanceof DOMException && err.name === 'AbortError') return;
             if (active) {
-              if (settings.pipedFallbackToPreview && directPreview) {
+              if (fallbackToPreview && directPreview) {
                 setResolvedUrl(directPreview);
-                setStreamLabel('30s Preview (Piped unavailable)');
+                setStreamLabel(`30s Preview (${providerLabel} unavailable)`);
               } else {
                 setResolvedUrl('');
-                setStreamLabel('Piped unavailable');
+                setStreamLabel(`${providerLabel} unavailable`);
                 setManualPreviewUrl(directPreview);
                 setLoadError(
                   err instanceof Error
                     ? err.message
-                    : 'Could not load full audio via Piped. Try another instance in Settings.',
+                    : `Could not load full audio via ${providerLabel}. Try another instance in Settings.`,
                 );
               }
             }
@@ -225,6 +269,9 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
     settings.pipedInstanceUrl,
     settings.pipedAutoFailover,
     settings.pipedFallbackToPreview,
+    settings.invidiousInstanceUrl,
+    settings.invidiousAutoFailover,
+    settings.invidiousFallbackToPreview,
   ]);
 
   useEffect(() => {
@@ -298,7 +345,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
           if (previewFallbackUrl && resolvedUrl !== previewFallbackUrl) {
             setResolvedUrl(previewFallbackUrl);
             setPreviewFallbackUrl('');
-            setStreamLabel('30s Preview (Piped unavailable)');
+            setStreamLabel(`30s Preview (${fallbackProviderLabel} unavailable)`);
             return;
           }
           setIsPlaying(false);
@@ -400,7 +447,7 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
                   onClick={() => {
                     setLoadError(null);
                     setResolvedUrl(manualPreviewUrl);
-                    setStreamLabel('30s Preview (Piped unavailable)');
+                    setStreamLabel(`30s Preview (${fallbackProviderLabel} unavailable)`);
                   }}
                   className="whitespace-nowrap rounded border border-[#D99B26]/50 bg-[#D99B26]/15 px-2 py-0.5 font-medium text-[#F5C563] transition-colors hover:bg-[#D99B26]/25"
                 >
