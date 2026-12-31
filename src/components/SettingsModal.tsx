@@ -1,0 +1,357 @@
+import { useEffect, useState } from 'react';
+import { CheckCircle2, Loader2, Trash2, X, AlertCircle } from 'lucide-react';
+import type { AppSettings, CompressionLevel, FolderTemplate } from '../types/music';
+import { formatBytes, validateCustomApiUrl } from '../utils/archive';
+import { estimateStorageUsage } from '../utils/storage';
+
+interface SettingsModalProps {
+  open: boolean;
+  settings: AppSettings;
+  savedArchivesCount: number;
+  savedArchivesBytes: number;
+  onSave: (next: AppSettings) => void;
+  onClose: () => void;
+  onRequestClearAll: () => void;
+}
+
+export function SettingsModal({
+  open,
+  settings,
+  savedArchivesCount,
+  savedArchivesBytes,
+  onSave,
+  onClose,
+  onRequestClearAll,
+}: SettingsModalProps) {
+  const [draft, setDraft] = useState<AppSettings>(settings);
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [storageEst, setStorageEst] = useState<{ usedBytes: number; quotaBytes: number }>({
+    usedBytes: 0,
+    quotaBytes: 0,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(settings);
+    setUrlError(null);
+    setTestResult(null);
+    void estimateStorageUsage().then(setStorageEst);
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, settings, onClose]);
+
+  if (!open) return null;
+
+  const handleTestEndpoint = async () => {
+    setTestResult(null);
+    const check = validateCustomApiUrl(draft.customApiBaseUrl);
+    if (!check.valid || !check.normalized) {
+      setUrlError(check.error || 'Enter a valid URL.');
+      return;
+    }
+    setUrlError(null);
+    setTesting(true);
+    try {
+      const res = await fetch('/api/test-endpoint', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl: check.normalized }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      setTestResult({
+        ok: Boolean(data.ok),
+        message: data.message || data.error || 'Endpoint test finished.',
+      });
+    } catch {
+      setTestResult({ ok: false, message: 'Failed to reach server for endpoint test.' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (draft.apiSource === 'kadhan-custom') {
+      const check = validateCustomApiUrl(draft.customApiBaseUrl);
+      if (!check.valid || !check.normalized) {
+        setUrlError(check.error || 'Enter a valid Kadhan Rocks API URL.');
+        return;
+      }
+      onSave({ ...draft, customApiBaseUrl: check.normalized });
+    } else {
+      onSave(draft);
+    }
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+      onClick={onClose}
+    >
+      <form
+        onSubmit={handleSubmit}
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#16191E] shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-white/8 px-6 py-4">
+          <h2 id="settings-modal-title" className="text-lg font-semibold text-[#F3F4F6]">
+            Source & Archive Settings
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close settings"
+            className="rounded-lg p-1.5 text-[#9CA3AF] hover:bg-white/5 hover:text-[#F3F4F6]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+          {/* API Source */}
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-[#F3F4F6]">Discography API Source</h3>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft((d) => ({ ...d, apiSource: 'open-catalog' }));
+                  setUrlError(null);
+                  setTestResult(null);
+                }}
+                className={`rounded-lg border p-3 text-left transition-colors ${
+                  draft.apiSource === 'open-catalog'
+                    ? 'border-[#D99B26] bg-[#D99B26]/10'
+                    : 'border-white/10 bg-[#101215] hover:border-white/20'
+                }`}
+              >
+                <p className="text-sm font-semibold text-[#F3F4F6]">Open Music Catalog</p>
+                <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                  Live search, artwork &amp; 30s previews only
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDraft((d) => ({ ...d, apiSource: 'kadhan-custom' }))}
+                className={`rounded-lg border p-3 text-left transition-colors ${
+                  draft.apiSource === 'kadhan-custom'
+                    ? 'border-[#D99B26] bg-[#D99B26]/10'
+                    : 'border-white/10 bg-[#101215] hover:border-white/20'
+                }`}
+              >
+                <p className="text-sm font-semibold text-[#F3F4F6]">Kadhan Rocks Custom API</p>
+                <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                  Connect your own API base URL
+                </p>
+              </button>
+            </div>
+
+            {draft.apiSource === 'kadhan-custom' ? (
+              <div className="space-y-2 pt-1">
+                <label htmlFor="custom-api-url" className="block text-xs font-medium text-[#D1D5DB]">
+                  Base URL (expects /search, /search/tracks &amp; /artist/:id/discography)
+                </label>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    id="custom-api-url"
+                    type="url"
+                    value={draft.customApiBaseUrl}
+                    onChange={(e) => {
+                      setDraft((d) => ({ ...d, customApiBaseUrl: e.target.value }));
+                      setUrlError(null);
+                      setTestResult(null);
+                    }}
+                    placeholder="https://api.yourdomain.com"
+                    className="flex-1 rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] placeholder-[#6B7280] focus:border-[#D99B26] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleTestEndpoint}
+                    disabled={testing}
+                    className="inline-flex h-10 whitespace-nowrap items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#101215] px-3.5 text-xs font-medium text-[#E5E7EB] hover:bg-white/5 disabled:opacity-50"
+                  >
+                    {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    <span>Test Connection</span>
+                  </button>
+                </div>
+                {urlError ? (
+                  <p className="text-xs text-[#F87171]">{urlError}</p>
+                ) : null}
+                {testResult ? (
+                  <p
+                    className={`flex items-center gap-1.5 text-xs ${
+                      testResult.ok ? 'text-[#4ADE80]' : 'text-[#F87171]'
+                    }`}
+                  >
+                    {testResult.ok ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{testResult.message}</span>
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-xs leading-relaxed text-[#6B7280]">
+                The built-in Open Music Catalog only supplies 30-second previews (not full songs). Connect your own full-track API above or upload your own .m4a/.mp3 files in Playlist Mixer.
+              </p>
+            )}
+          </section>
+
+          <div className="border-t border-white/8" />
+
+          {/* ZIP & Folder Structure */}
+          <section className="space-y-4">
+            <h3 className="text-sm font-semibold text-[#F3F4F6]">ZIP Archive Organization</h3>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label htmlFor="folder-template" className="block text-xs font-medium text-[#9CA3AF]">
+                  Album subfolder naming
+                </label>
+                <select
+                  id="folder-template"
+                  value={draft.folderTemplate}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, folderTemplate: e.target.value as FolderTemplate }))
+                  }
+                  className="w-full rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] focus:border-[#D99B26] focus:outline-none"
+                >
+                  <option value="year-album">Year - Album Title</option>
+                  <option value="index-album-year">01 - Album Title (Year)</option>
+                  <option value="album-only">Album Title</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="compression-level" className="block text-xs font-medium text-[#9CA3AF]">
+                  ZIP compression
+                </label>
+                <select
+                  id="compression-level"
+                  value={draft.compressionLevel}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, compressionLevel: e.target.value as CompressionLevel }))
+                  }
+                  className="w-full rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] focus:border-[#D99B26] focus:outline-none"
+                >
+                  <option value="fast">Fast (Level 1)</option>
+                  <option value="balanced">Balanced (Level 6)</option>
+                  <option value="maximum">Maximum (Level 9)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="concurrency-input" className="block text-xs font-medium text-[#9CA3AF]">
+                  Parallel downloads ({draft.concurrency})
+                </label>
+                <input
+                  id="concurrency-input"
+                  type="range"
+                  min={1}
+                  max={6}
+                  value={draft.concurrency}
+                  onChange={(e) => setDraft((d) => ({ ...d, concurrency: Number(e.target.value) }))}
+                  className="w-full accent-[#D99B26]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="retries-input" className="block text-xs font-medium text-[#9CA3AF]">
+                  Retries per file ({draft.maxRetries})
+                </label>
+                <input
+                  id="retries-input"
+                  type="range"
+                  min={0}
+                  max={5}
+                  value={draft.maxRetries}
+                  onChange={(e) => setDraft((d) => ({ ...d, maxRetries: Number(e.target.value) }))}
+                  className="w-full accent-[#D99B26]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+              {[
+                { key: 'embedAudioTags', label: 'Embed iTunes tags & cover art' },
+                { key: 'includeArtwork', label: 'Include cover.jpg in folders' },
+                { key: 'includeMetadataJson', label: 'Include album & discography JSON' },
+                { key: 'includeM3uPlaylist', label: 'Include tracklist.m3u playlists' },
+                { key: 'autoDownloadToDisk', label: 'Also trigger browser .ZIP save' },
+              ].map((item) => (
+                <label
+                  key={item.key}
+                  className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-white/8 bg-[#101215] px-3 py-2 text-xs text-[#E5E7EB]"
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft[item.key as keyof AppSettings])}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, [item.key]: e.target.checked }))
+                    }
+                    className="h-4 w-4 rounded border-white/20 bg-transparent accent-[#D99B26]"
+                  />
+                  <span>{item.label}</span>
+                </label>
+              ))}
+            </div>
+          </section>
+
+          <div className="border-t border-white/8" />
+
+          {/* Local Storage */}
+          <section className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold text-[#F3F4F6]">Local Storage</h3>
+              <p className="mt-0.5 text-xs text-[#9CA3AF] tabular-nums">
+                {savedArchivesCount} saved {savedArchivesCount === 1 ? 'archive' : 'archives'} ·{' '}
+                {formatBytes(savedArchivesBytes)}
+                {storageEst.quotaBytes > 0
+                  ? ` of ${formatBytes(storageEst.quotaBytes)} browser quota`
+                  : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onRequestClearAll}
+              disabled={savedArchivesCount === 0}
+              className="inline-flex whitespace-nowrap items-center gap-1.5 rounded-lg border border-[#EF4444]/35 px-3 py-2 text-xs font-medium text-[#F87171] transition-colors hover:bg-[#EF4444]/10 disabled:opacity-35"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Clear All Archives</span>
+            </button>
+          </section>
+        </div>
+
+        <div className="flex items-center justify-end gap-3 border-t border-white/8 px-6 py-4">
+          <button
+            type="button"
+            onClick={onClose}
+            className="whitespace-nowrap rounded-lg border border-white/10 px-4 py-2 text-sm font-medium text-[#E5E7EB] hover:bg-white/5"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="whitespace-nowrap rounded-lg bg-[#D99B26] px-5 py-2 text-sm font-semibold text-[#0B0C0E] hover:bg-[#E5AC3D]"
+          >
+            Save Settings
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -1,0 +1,740 @@
+// server.ts
+import express from "express";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import dotenv from "dotenv";
+
+// src/utils/archive.ts
+function extractYear(releaseDate) {
+  if (!releaseDate) return "Unknown";
+  const match = releaseDate.match(/(\d{4})/);
+  return match ? match[1] : "Unknown";
+}
+function classifyReleaseType(trackCount, collectionName) {
+  const lower = (collectionName || "").toLowerCase();
+  if (/\b(greatest hits|best of|anthology|compilation|collection|essentials|complete)\b/.test(
+    lower
+  )) {
+    return "compilation";
+  }
+  if (/\bep\b/.test(lower) || /\b-\s*ep$/i.test(collectionName || "")) {
+    return "ep";
+  }
+  if (/\bsingle\b/.test(lower) || /\b-\s*single$/i.test(collectionName || "")) {
+    return "single";
+  }
+  if (trackCount <= 3) return "single";
+  if (trackCount <= 6) return "ep";
+  return "album";
+}
+function isPrivateOrBlockedHost(hostname) {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h === "0.0.0.0" || h === "::1" || h === "::" || h.endsWith(".local") || h.endsWith(".internal") || h === "metadata.google.internal") {
+    return true;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
+  }
+  if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:") || h.startsWith("::ffff:127.")) {
+    return true;
+  }
+  return false;
+}
+function validateCustomApiUrl(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { valid: false, error: "Enter a base URL such as https://api.example.com" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, error: "Must be a valid absolute URL including https://" };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { valid: false, error: "Only http:// and https:// endpoints are supported." };
+  }
+  if (isPrivateOrBlockedHost(parsed.hostname)) {
+    return { valid: false, error: "Localhost, private network, and metadata addresses are not allowed." };
+  }
+  const normalized = parsed.toString().replace(/\/+$/, "");
+  return { valid: true, normalized };
+}
+
+// server.ts
+dotenv.config();
+var __filename = fileURLToPath(import.meta.url);
+var __dirname = path.dirname(__filename);
+var PORT = Number(process.env.PORT) || 3e3;
+var REQUEST_TIMEOUT_MS = 12e3;
+var MAX_PROXY_BYTES = 25 * 1024 * 1024;
+var MEDIA_HOST_ALLOWLIST = [
+  "mzstatic.com",
+  "itunes.apple.com",
+  "coverartarchive.org",
+  "archive.org"
+];
+function isHostAllowedForProxy(hostname, extraAllowedHost) {
+  const lower = hostname.toLowerCase();
+  if (isPrivateOrBlockedHost(lower)) return false;
+  if (extraAllowedHost && lower === extraAllowedHost.toLowerCase()) return true;
+  return MEDIA_HOST_ALLOWLIST.some(
+    (allowed) => lower === allowed || lower.endsWith(`.${allowed}`)
+  );
+}
+async function fetchJsonWithTimeout(url, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "GrooveVault/1.0 (Discography Archiver)",
+        Accept: "application/json"
+      }
+    });
+    if (!res.ok) {
+      throw new Error(`Upstream responded with status ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function upgradeArtworkUrl(url) {
+  if (!url) return "";
+  return url.replace("http://", "https://").replace(/\/\d+x\d+bb\./i, "/600x600bb.");
+}
+async function searchOpenCatalogArtists(query) {
+  const encoded = encodeURIComponent(query);
+  const [artistData, albumData] = await Promise.all([
+    fetchJsonWithTimeout(
+      `https://itunes.apple.com/search?term=${encoded}&entity=musicArtist&limit=12`
+    ),
+    fetchJsonWithTimeout(
+      `https://itunes.apple.com/search?term=${encoded}&entity=album&limit=40`
+    )
+  ]);
+  const artworkByArtist = /* @__PURE__ */ new Map();
+  for (const item of albumData.results || []) {
+    if (!item.artistId) continue;
+    const prev = artworkByArtist.get(item.artistId);
+    const art = upgradeArtworkUrl(item.artworkUrl100 || item.artworkUrl60);
+    if (!prev) {
+      artworkByArtist.set(item.artistId, { art, count: 1 });
+    } else {
+      artworkByArtist.set(item.artistId, {
+        art: prev.art || art,
+        count: prev.count + 1
+      });
+    }
+  }
+  return (artistData.results || []).filter((r) => r.artistId && r.artistName).map((r) => {
+    const id = r.artistId;
+    const info = artworkByArtist.get(id);
+    return {
+      id: String(id),
+      name: r.artistName,
+      genre: r.primaryGenreName || "Music",
+      source: "open-catalog",
+      artworkUrl: info?.art || void 0,
+      albumCount: info?.count,
+      externalUrl: r.artistLinkUrl
+    };
+  });
+}
+async function fetchOpenCatalogDiscography(artistId) {
+  if (!/^\d+$/.test(artistId)) {
+    throw new Error("Invalid artist identifier.");
+  }
+  const [albumsRes, songsRes] = await Promise.all([
+    fetchJsonWithTimeout(
+      `https://itunes.apple.com/lookup?id=${artistId}&entity=album&limit=100`
+    ),
+    fetchJsonWithTimeout(
+      `https://itunes.apple.com/lookup?id=${artistId}&entity=song&limit=200`
+    )
+  ]);
+  const albumItems = albumsRes.results || [];
+  const songItems = songsRes.results || [];
+  const artistRow = albumItems.find((r) => r.wrapperType === "artist") || songItems.find((r) => r.wrapperType === "artist");
+  if (!artistRow || !artistRow.artistName) {
+    throw new Error("Artist not found in catalog.");
+  }
+  const artist = {
+    id: String(artistRow.artistId || artistId),
+    name: artistRow.artistName,
+    genre: artistRow.primaryGenreName || "Music",
+    source: "open-catalog",
+    externalUrl: artistRow.artistLinkUrl
+  };
+  const albumsMap = /* @__PURE__ */ new Map();
+  for (const col of albumItems) {
+    if (col.wrapperType !== "collection" || !col.collectionId || !col.collectionName) continue;
+    const id = String(col.collectionId);
+    const trackCount = col.trackCount || 0;
+    albumsMap.set(id, {
+      id,
+      title: col.collectionName,
+      artistId: artist.id,
+      artistName: col.artistName || artist.name,
+      releaseDate: col.releaseDate || "",
+      year: extractYear(col.releaseDate),
+      genre: col.primaryGenreName || artist.genre,
+      releaseType: classifyReleaseType(trackCount, col.collectionName),
+      artworkUrl: upgradeArtworkUrl(col.artworkUrl100 || col.artworkUrl60),
+      trackCount,
+      discCount: 1,
+      copyright: col.copyright,
+      externalUrl: col.collectionViewUrl,
+      tracks: []
+    });
+  }
+  const seenTrackIds = /* @__PURE__ */ new Set();
+  const addTrack = (song) => {
+    if (song.wrapperType !== "track" || !song.trackId || !song.collectionId || !song.trackName) return;
+    const tid = String(song.trackId);
+    if (seenTrackIds.has(tid)) return;
+    seenTrackIds.add(tid);
+    const cid = String(song.collectionId);
+    if (!albumsMap.has(cid)) {
+      const colName = song.collectionName || "Untitled Release";
+      albumsMap.set(cid, {
+        id: cid,
+        title: colName,
+        artistId: artist.id,
+        artistName: song.artistName || artist.name,
+        releaseDate: song.releaseDate || "",
+        year: extractYear(song.releaseDate),
+        genre: song.primaryGenreName || artist.genre,
+        releaseType: classifyReleaseType(song.trackCount || 1, colName),
+        artworkUrl: upgradeArtworkUrl(song.artworkUrl100 || song.artworkUrl60),
+        trackCount: song.trackCount || 1,
+        discCount: song.discCount || 1,
+        externalUrl: song.collectionViewUrl,
+        tracks: []
+      });
+    }
+    const album = albumsMap.get(cid);
+    const preview = song.previewUrl ? song.previewUrl.replace("http://", "https://") : void 0;
+    const ext = preview?.toLowerCase().includes(".mp3") ? "mp3" : "m4a";
+    const track = {
+      id: tid,
+      title: song.trackName,
+      artistName: song.artistName || artist.name,
+      albumId: cid,
+      albumTitle: album.title,
+      trackNumber: song.trackNumber || album.tracks.length + 1,
+      discNumber: song.discNumber || 1,
+      durationMs: song.trackTimeMillis || 0,
+      previewUrl: preview,
+      downloadUrl: preview,
+      explicit: song.trackExplicitness === "explicit",
+      fileExtension: ext
+    };
+    album.tracks.push(track);
+    album.discCount = Math.max(album.discCount, track.discNumber);
+  };
+  for (const song of songItems) {
+    addTrack(song);
+  }
+  const dedupedByKey = /* @__PURE__ */ new Map();
+  for (const album of albumsMap.values()) {
+    const normalizedTitle = album.title.toLowerCase().replace(/\s+/g, " ").trim();
+    const key = `${album.artistName.toLowerCase()}::${normalizedTitle}::${album.year}`;
+    const existing = dedupedByKey.get(key);
+    if (!existing) {
+      dedupedByKey.set(key, album);
+    } else {
+      const existingScore = existing.tracks.length * 10 + existing.trackCount;
+      const nextScore = album.tracks.length * 10 + album.trackCount;
+      if (nextScore > existingScore) {
+        dedupedByKey.set(key, album);
+      }
+    }
+  }
+  const targetArtistLower = artist.name.toLowerCase();
+  const albumsToHydrate = Array.from(dedupedByKey.values()).filter((a) => a.tracks.length < Math.min(a.trackCount || 1, 20)).sort((a, b) => {
+    const aOwn = a.artistName.toLowerCase().includes(targetArtistLower) ? 1 : 0;
+    const bOwn = b.artistName.toLowerCase().includes(targetArtistLower) ? 1 : 0;
+    if (aOwn !== bOwn) return bOwn - aOwn;
+    if (a.releaseType !== b.releaseType) {
+      return a.releaseType === "album" ? -1 : b.releaseType === "album" ? 1 : 0;
+    }
+    return (b.year || "0").localeCompare(a.year || "0");
+  }).slice(0, 24);
+  const batchSize = 5;
+  for (let i = 0; i < albumsToHydrate.length; i += batchSize) {
+    const batch = albumsToHydrate.slice(i, i + batchSize);
+    await Promise.allSettled(
+      batch.map(async (album) => {
+        try {
+          const data = await fetchJsonWithTimeout(
+            `https://itunes.apple.com/lookup?id=${album.id}&entity=song&limit=100`,
+            7e3
+          );
+          for (const row of data.results || []) {
+            addTrack(row);
+          }
+        } catch {
+        }
+      })
+    );
+  }
+  const albums = Array.from(dedupedByKey.values()).map((album) => {
+    album.tracks.sort((a, b) => {
+      if (a.discNumber !== b.discNumber) return a.discNumber - b.discNumber;
+      return a.trackNumber - b.trackNumber;
+    });
+    if (album.tracks.length > 0 && album.trackCount < album.tracks.length) {
+      album.trackCount = album.tracks.length;
+    }
+    return album;
+  }).sort((a, b) => {
+    const aOwn = a.artistName.toLowerCase().includes(targetArtistLower) ? 1 : 0;
+    const bOwn = b.artistName.toLowerCase().includes(targetArtistLower) ? 1 : 0;
+    if (aOwn !== bOwn) return bOwn - aOwn;
+    const dateA = a.releaseDate ? new Date(a.releaseDate).getTime() : 0;
+    const dateB = b.releaseDate ? new Date(b.releaseDate).getTime() : 0;
+    return dateB - dateA;
+  });
+  artist.artworkUrl = albums.find((a) => a.artworkUrl)?.artworkUrl;
+  artist.albumCount = albums.length;
+  return {
+    artist,
+    albums,
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    sourceLabel: "Open Music Catalog"
+  };
+}
+function normalizeCustomArtists(payload) {
+  const arr = Array.isArray(payload) ? payload : payload && typeof payload === "object" ? payload.artists || payload.results || payload.data || [] : [];
+  if (!Array.isArray(arr)) return [];
+  return arr.map((raw) => {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw;
+    const id = String(item.id ?? item.artistId ?? item.slug ?? "").trim();
+    const name = String(item.name ?? item.artistName ?? item.title ?? "").trim();
+    if (!id || !name) return null;
+    return {
+      id,
+      name,
+      genre: String(item.genre ?? item.primaryGenreName ?? "Music"),
+      source: "kadhan-custom",
+      artworkUrl: typeof item.artworkUrl === "string" ? item.artworkUrl : typeof item.image === "string" ? item.image : void 0,
+      albumCount: typeof item.albumCount === "number" ? item.albumCount : void 0
+    };
+  }).filter((x) => x !== null);
+}
+function normalizeCustomDiscography(payload, artistId, baseUrl) {
+  const obj = payload && typeof payload === "object" ? payload : {};
+  const rawArtist = obj.artist && typeof obj.artist === "object" ? obj.artist : obj;
+  const artistName = String(rawArtist.name ?? rawArtist.artistName ?? artistId);
+  const artist = {
+    id: String(rawArtist.id ?? artistId),
+    name: artistName,
+    genre: String(rawArtist.genre ?? "Music"),
+    source: "kadhan-custom",
+    artworkUrl: typeof rawArtist.artworkUrl === "string" ? rawArtist.artworkUrl : void 0
+  };
+  const rawAlbums = Array.isArray(obj.albums) ? obj.albums : Array.isArray(obj.releases) ? obj.releases : Array.isArray(obj.discography) ? obj.discography : [];
+  const albums = rawAlbums.map((entry, idx) => {
+    if (!entry || typeof entry !== "object") return null;
+    const al = entry;
+    const alId = String(al.id ?? `${artistId}-album-${idx + 1}`);
+    const title = String(al.title ?? al.name ?? `Release ${idx + 1}`);
+    const rawTracks = Array.isArray(al.tracks) ? al.tracks : [];
+    const tracks = rawTracks.map((tr, tIdx) => {
+      if (!tr || typeof tr !== "object") return null;
+      const tk = tr;
+      const audioUrl = typeof tk.downloadUrl === "string" ? tk.downloadUrl : typeof tk.url === "string" ? tk.url : typeof tk.previewUrl === "string" ? tk.previewUrl : void 0;
+      const extMatch = audioUrl?.match(/\.([a-z0-9]{2,5})(?:[?#]|$)/i);
+      return {
+        id: String(tk.id ?? `${alId}-track-${tIdx + 1}`),
+        title: String(tk.title ?? tk.name ?? `Track ${tIdx + 1}`),
+        artistName: String(tk.artistName ?? artistName),
+        albumId: alId,
+        albumTitle: title,
+        trackNumber: Number(tk.trackNumber ?? tIdx + 1),
+        discNumber: Number(tk.discNumber ?? 1),
+        durationMs: Number(tk.durationMs ?? (typeof tk.duration === "number" ? tk.duration * 1e3 : 0)),
+        previewUrl: audioUrl,
+        downloadUrl: audioUrl,
+        fileExtension: extMatch ? extMatch[1].toLowerCase() : "mp3"
+      };
+    }).filter((x) => x !== null);
+    const releaseDate = String(al.releaseDate ?? al.year ?? "");
+    return {
+      id: alId,
+      title,
+      artistId: artist.id,
+      artistName,
+      releaseDate,
+      year: extractYear(releaseDate),
+      genre: String(al.genre ?? artist.genre),
+      releaseType: classifyReleaseType(tracks.length, title),
+      artworkUrl: typeof al.artworkUrl === "string" ? al.artworkUrl : typeof al.cover === "string" ? al.cover : "",
+      trackCount: tracks.length,
+      discCount: tracks.reduce((m, t) => Math.max(m, t.discNumber), 1),
+      tracks
+    };
+  }).filter((x) => x !== null);
+  return {
+    artist: { ...artist, albumCount: albums.length },
+    albums,
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    sourceLabel: "Kadhan Rocks Custom API",
+    sourceUrl: baseUrl
+  };
+}
+async function createServer() {
+  const app = express();
+  app.use(express.json({ limit: "1mb" }));
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, service: "groovevault" });
+  });
+  app.post("/api/test-endpoint", async (req, res) => {
+    const rawUrl = typeof req.body?.baseUrl === "string" ? req.body.baseUrl : "";
+    const check = validateCustomApiUrl(rawUrl);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ ok: false, error: check.error || "Invalid endpoint URL." });
+      return;
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7e3);
+      const probe = await fetch(`${check.normalized}/search?q=rock`, {
+        signal: controller.signal,
+        headers: { Accept: "application/json", "User-Agent": "GrooveVault/1.0" }
+      });
+      clearTimeout(timer);
+      res.json({
+        ok: probe.ok,
+        status: probe.status,
+        message: probe.ok ? `Connected (${probe.status}). Custom endpoint responded successfully.` : `Endpoint reached but returned HTTP ${probe.status}.`
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? `Could not reach endpoint: ${err.message}` : "Connection failed."
+      });
+    }
+  });
+  app.get("/api/search", async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!q || q.length > 120) {
+      res.status(400).json({ error: "Provide a search query between 1 and 120 characters." });
+      return;
+    }
+    const customBaseRaw = typeof req.query.customBase === "string" ? req.query.customBase.trim() : "";
+    if (customBaseRaw) {
+      const check = validateCustomApiUrl(customBaseRaw);
+      if (!check.valid || !check.normalized) {
+        res.status(400).json({ error: check.error || "Invalid custom API URL." });
+        return;
+      }
+      try {
+        const data = await fetchJsonWithTimeout(
+          `${check.normalized}/search?q=${encodeURIComponent(q)}`
+        );
+        const artists = normalizeCustomArtists(data);
+        res.json({ artists, sourceLabel: "Kadhan Rocks Custom API" });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? `Custom Kadhan Rocks API error: ${err.message}` : "Failed to reach custom API."
+        });
+        return;
+      }
+    }
+    try {
+      const artists = await searchOpenCatalogArtists(q);
+      res.json({ artists, sourceLabel: "Open Music Catalog" });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Catalog search failed: ${err.message}` : "Catalog search failed."
+      });
+    }
+  });
+  app.get("/api/artist/:id/discography", async (req, res) => {
+    const artistId = (req.params.id || "").trim();
+    if (!artistId || artistId.length > 120 || !/^[a-zA-Z0-9_-]+$/.test(artistId)) {
+      res.status(400).json({ error: "Invalid artist identifier." });
+      return;
+    }
+    const customBaseRaw = typeof req.query.customBase === "string" ? req.query.customBase.trim() : "";
+    if (customBaseRaw) {
+      const check = validateCustomApiUrl(customBaseRaw);
+      if (!check.valid || !check.normalized) {
+        res.status(400).json({ error: check.error || "Invalid custom API URL." });
+        return;
+      }
+      try {
+        const data = await fetchJsonWithTimeout(
+          `${check.normalized}/artist/${encodeURIComponent(artistId)}/discography`
+        );
+        res.json(normalizeCustomDiscography(data, artistId, check.normalized));
+        return;
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? `Custom Kadhan Rocks API error: ${err.message}` : "Failed to scrape discography from custom endpoint."
+        });
+        return;
+      }
+    }
+    try {
+      const discography = await fetchOpenCatalogDiscography(artistId);
+      res.json(discography);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Failed to fetch discography: ${err.message}` : "Failed to fetch discography."
+      });
+    }
+  });
+  app.get("/api/search-tracks", async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!q || q.length > 120) {
+      res.status(400).json({ error: "Provide a search query between 1 and 120 characters." });
+      return;
+    }
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=24`
+      );
+      const tracks = (data.results || []).filter((s) => s.wrapperType === "track" && s.trackId && s.trackName).map((s) => {
+        const preview = s.previewUrl ? s.previewUrl.replace("http://", "https://") : void 0;
+        const ext = preview?.toLowerCase().includes(".mp3") ? "mp3" : "m4a";
+        return {
+          id: String(s.trackId),
+          title: s.trackName,
+          artistName: s.artistName || "Unknown Artist",
+          albumId: String(s.collectionId || s.trackId),
+          albumTitle: s.collectionName || "Single",
+          trackNumber: s.trackNumber || 1,
+          discNumber: s.discNumber || 1,
+          durationMs: s.trackTimeMillis || 0,
+          previewUrl: preview,
+          downloadUrl: preview,
+          artworkUrl: upgradeArtworkUrl(s.artworkUrl100 || s.artworkUrl60),
+          explicit: s.trackExplicitness === "explicit",
+          fileExtension: ext
+        };
+      });
+      res.json({ tracks });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Song search failed: ${err.message}` : "Song search failed."
+      });
+    }
+  });
+  app.get("/api/search-covers", async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!q || q.length > 120) {
+      res.status(400).json({ error: "Provide a cover search query between 1 and 120 characters." });
+      return;
+    }
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=album&limit=24`
+      );
+      const seenUrls = /* @__PURE__ */ new Set();
+      const covers = (data.results || []).filter((al) => al.artworkUrl100 && al.collectionName).map((al) => {
+        const highRes = upgradeArtworkUrl(al.artworkUrl100);
+        return {
+          id: String(al.collectionId || highRes),
+          title: al.collectionName,
+          subtitle: `${al.artistName || "Unknown"}${al.releaseDate ? ` \xB7 ${extractYear(al.releaseDate)}` : ""}`,
+          url: highRes,
+          thumbnailUrl: (al.artworkUrl100 || highRes).replace("http://", "https://")
+        };
+      }).filter((item) => {
+        if (seenUrls.has(item.url)) return false;
+        seenUrls.add(item.url);
+        return true;
+      });
+      res.json({ covers });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Cover search failed: ${err.message}` : "Cover search failed."
+      });
+    }
+  });
+  app.get("/api/cover-proxy", async (req, res) => {
+    const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+    if (!rawUrl) {
+      res.status(400).json({ error: "Missing image url parameter." });
+      return;
+    }
+    let currentUrl;
+    try {
+      currentUrl = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: "Invalid image URL." });
+      return;
+    }
+    const MAX_COVER_BYTES = 10 * 1024 * 1024;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1e4);
+    try {
+      let upstream = null;
+      for (let hop = 0; hop < 3; hop += 1) {
+        if (currentUrl.protocol !== "https:" && currentUrl.protocol !== "http:") {
+          res.status(400).json({ error: "Only http:// and https:// image URLs are allowed." });
+          return;
+        }
+        if (isPrivateOrBlockedHost(currentUrl.hostname)) {
+          res.status(403).json({ error: "Image host is not permitted." });
+          return;
+        }
+        const attempt = await fetch(currentUrl.toString(), {
+          signal: controller.signal,
+          redirect: "manual",
+          headers: { "User-Agent": "GrooveVault/1.0", Accept: "image/*" }
+        });
+        if (attempt.status >= 300 && attempt.status < 400) {
+          const location = attempt.headers.get("location");
+          if (!location) break;
+          currentUrl = new URL(location, currentUrl);
+          continue;
+        }
+        upstream = attempt;
+        break;
+      }
+      if (!upstream) {
+        res.status(502).json({ error: "Too many redirects while fetching cover image." });
+        return;
+      }
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: `Image host returned HTTP ${upstream.status}.` });
+        return;
+      }
+      const contentType = (upstream.headers.get("content-type") || "").toLowerCase();
+      if (!contentType.startsWith("image/")) {
+        res.status(415).json({ error: "The URL did not return a valid image file." });
+        return;
+      }
+      const contentLength = Number(upstream.headers.get("content-length") || 0);
+      if (contentLength > MAX_COVER_BYTES) {
+        res.status(413).json({ error: "Cover image exceeds 10 MB limit." });
+        return;
+      }
+      const arrayBuffer = await upstream.arrayBuffer();
+      if (arrayBuffer.byteLength > MAX_COVER_BYTES) {
+        res.status(413).json({ error: "Cover image exceeds 10 MB limit." });
+        return;
+      }
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Length", String(arrayBuffer.byteLength));
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.send(Buffer.from(arrayBuffer));
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Could not load cover image: ${err.message}` : "Cover fetch failed."
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  app.get("/api/media-proxy", async (req, res) => {
+    const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+    const customBaseRaw = typeof req.query.customBase === "string" ? req.query.customBase.trim() : "";
+    if (!rawUrl) {
+      res.status(400).json({ error: "Missing media url parameter." });
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: "Invalid media URL." });
+      return;
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      res.status(400).json({ error: "Unsupported media URL protocol." });
+      return;
+    }
+    let extraAllowedHost;
+    if (customBaseRaw) {
+      const customCheck = validateCustomApiUrl(customBaseRaw);
+      if (customCheck.valid && customCheck.normalized) {
+        extraAllowedHost = new URL(customCheck.normalized).hostname;
+      }
+    }
+    if (!isHostAllowedForProxy(parsed.hostname, extraAllowedHost)) {
+      res.status(403).json({ error: "Media host is not permitted." });
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15e3);
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        headers: { "User-Agent": "GrooveVault/1.0" }
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: `Media fetch failed (${upstream.status}).` });
+        return;
+      }
+      const contentLength = Number(upstream.headers.get("content-length") || 0);
+      if (contentLength > MAX_PROXY_BYTES) {
+        res.status(413).json({ error: "Media file exceeds size limit." });
+        return;
+      }
+      const contentType = upstream.headers.get("content-type") || "application/octet-stream";
+      const safeTypes = ["audio/", "image/", "application/octet-stream", "video/mp4"];
+      if (!safeTypes.some((prefix) => contentType.toLowerCase().startsWith(prefix))) {
+        res.status(415).json({ error: "Unsupported media content type." });
+        return;
+      }
+      const arrayBuffer = await upstream.arrayBuffer();
+      if (arrayBuffer.byteLength > MAX_PROXY_BYTES) {
+        res.status(413).json({ error: "Media file exceeds size limit." });
+        return;
+      }
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Length", String(arrayBuffer.byteLength));
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.send(Buffer.from(arrayBuffer));
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Proxy error: ${err.message}` : "Proxy error."
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  const isProd = process.env.NODE_ENV === "production";
+  if (isProd) {
+    const distDir = path.resolve(__dirname, "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
+  } else {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa"
+    });
+    const srcAssets = path.resolve(__dirname, "src/assets");
+    if (fs.existsSync(srcAssets)) {
+      app.use("/src/assets", express.static(srcAssets));
+    }
+    app.use(vite.middlewares);
+  }
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`GrooveVault server running on http://localhost:${PORT}`);
+  });
+}
+createServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

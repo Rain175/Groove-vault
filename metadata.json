@@ -1,0 +1,6 @@
+{
+  "name": "GrooveVault",
+  "description": "Scrape artist discographies, compress albums into organized ZIP archives in local storage, and browse or play your saved music library.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
