@@ -322,3 +322,27 @@ export function buildPipedStreamPath(params: {
   }
   return `/api/piped/stream?${qs.toString()}`;
 }
+
+export function isPipedInstanceUnavailableError(message: string): boolean {
+  const lower = (message || '').toLowerCase();
+  return (
+    lower.includes('could not find a working piped match') ||
+    lower.includes('could not return an audio stream') ||
+    lower.includes('api endpoint is unavailable') ||
+    lower.includes('api route not found') ||
+    lower.includes('http 404') ||
+    lower.includes('http 502') ||
+    lower.includes('http 503') ||
+    lower.includes('http 504') ||
+    lower.includes('http 525') ||
+    lower.includes('http 410') ||
+    lower.includes('http 429') ||
+    lower.includes('fetch failed') ||
+    lower.includes('unreachable') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  );
+}
+

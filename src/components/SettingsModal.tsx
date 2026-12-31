@@ -6,7 +6,7 @@ import type {
   FolderTemplate,
   PipedInstanceInfo,
 } from '../types/music';
-import { safeReadJson } from '../utils/apiClient';
+import { safeReadJson, testPipedInstanceDirect } from '../utils/apiClient';
 import { formatBytes, validateCustomApiUrl } from '../utils/archive';
 import { DEFAULT_PIPED_INSTANCES } from '../utils/piped';
 import { estimateStorageUsage } from '../utils/storage';
@@ -85,6 +85,11 @@ export function SettingsModal({
         body: JSON.stringify({ baseUrl: check.normalized }),
       });
       const parsed = await safeReadJson<{ ok?: boolean; message?: string; error?: string }>(res);
+      if (!parsed.isJson && res.status === 404 && draft.apiSource === 'piped') {
+        const directResult = await testPipedInstanceDirect(check.normalized);
+        setTestResult(directResult);
+        return;
+      }
       setTestResult({
         ok: Boolean(parsed.data?.ok),
         message:
@@ -315,7 +320,7 @@ export function SettingsModal({
                 </div>
 
                 <p className="text-xs leading-relaxed text-[#6B7280]">
-                  Discography metadata and artwork come from the Open Music Catalog, while full-length audio streams and ZIP downloads are resolved via your Piped API instance (preferring M4A for embedded cover art &amp; iTunes tags). Public Piped instances occasionally rate-limit or go offline—use Test Instance or paste a self-hosted instance URL if needed.
+                  Discography metadata and artwork come from the Open Music Catalog, while full-length audio streams and ZIP downloads are resolved via your Piped API instance (preferring M4A for embedded cover art &amp; iTunes tags). Public Piped instances frequently go offline or return HTTP 502/525. When fallback is enabled, downloads automatically save playable 30s catalog previews instead of empty folders. For reliable full-length songs, paste a working or self-hosted Piped URL and verify it with Test Instance.
                 </p>
               </div>
             ) : draft.apiSource === 'kadhan-custom' ? (

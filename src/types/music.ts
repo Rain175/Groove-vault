@@ -92,7 +92,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   apiSource: 'piped',
   pipedInstanceUrl: 'https://pipedapi.kavin.rocks',
   pipedAutoFailover: true,
-  pipedFallbackToPreview: false,
+  pipedFallbackToPreview: true,
   customApiBaseUrl: '',
   folderTemplate: 'year-album',
   compressionLevel: 'balanced',
@@ -141,6 +141,12 @@ export interface DownloadJob {
   completedAt?: string;
   errorMessage?: string;
   archiveId?: string;
+  audioTotalCount?: number;
+  audioSavedCount?: number;
+  audioFailedCount?: number;
+  previewFallbackCount?: number;
+  usedPreviewFallback?: boolean;
+  canRetryWithPreviews?: boolean;
   logs: DownloadLogEntry[];
 }
 

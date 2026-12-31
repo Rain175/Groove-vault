@@ -16,8 +16,9 @@ import {
   formatTrackFileName,
   sanitizePathSegment,
 } from './archive';
+import { isDirectCorsMediaHost } from './apiClient';
 import { embedAudioMetadata } from './audioTagger';
-import { buildPipedStreamPath } from './piped';
+import { buildPipedStreamPath, isPipedInstanceUnavailableError } from './piped';
 import { getArchiveZipBlob, getMixerAudioBlob, saveArchiveToLocalStorage } from './storage';
 
 interface FileTask {
@@ -86,16 +87,22 @@ async function fetchBufferWithRetry(
       const response = await fetch(url, { signal });
       if (!response.ok) {
         let serverMessage = `HTTP ${response.status}`;
+        let isNonJson404 = false;
         try {
           const contentType = (response.headers.get('content-type') || '').toLowerCase();
           if (contentType.includes('json')) {
             const payload = (await response.json()) as { error?: string };
             if (payload?.error) serverMessage = payload.error;
+          } else if (response.status === 404) {
+            isNonJson404 = true;
+            serverMessage = 'API endpoint is unavailable (HTTP 404).';
           }
         } catch {
           // Keep HTTP status message
         }
-        throw new Error(serverMessage);
+        const err = new Error(serverMessage) as Error & { isNonJson404?: boolean };
+        err.isNonJson404 = isNonJson404;
+        throw err;
       }
       return {
         buffer: await response.arrayBuffer(),
@@ -106,6 +113,9 @@ async function fetchBufferWithRetry(
         throw err;
       }
       lastError = err;
+      if ((err as { isNonJson404?: boolean })?.isNonJson404) {
+        break;
+      }
       if (attempt < maxRetries) {
         const delay = computeRetryDelay(attempt);
         const message = err instanceof Error ? err.message : 'Network error';
@@ -125,6 +135,29 @@ async function fetchWithRetry(
 ): Promise<ArrayBuffer> {
   const result = await fetchBufferWithRetry(url, maxRetries, signal, onRetry);
   return result.buffer;
+}
+
+async function fetchMediaWithDirectFallback(
+  proxyUrl: string,
+  directUrl: string,
+  maxRetries: number,
+  signal: AbortSignal,
+  onRetry: (attempt: number, errorText: string) => void,
+): Promise<ArrayBuffer> {
+  try {
+    return await fetchWithRetry(proxyUrl, maxRetries, signal, onRetry);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    const apiUnavailable =
+      Boolean((err as { isNonJson404?: boolean })?.isNonJson404) ||
+      (err instanceof Error && err.message.toLowerCase().includes('api endpoint is unavailable'));
+    if (apiUnavailable && isDirectCorsMediaHost(directUrl)) {
+      return await fetchWithRetry(directUrl, maxRetries, signal, onRetry);
+    }
+    throw err;
+  }
 }
 
 export function triggerBlobDownload(blob: Blob, fileName: string): void {
@@ -195,6 +228,14 @@ export async function extractFileFromSavedArchive(
   return URL.createObjectURL(typedBlob);
 }
 
+export interface DownloadCompletionMeta {
+  audioTotalCount: number;
+  audioSavedCount: number;
+  audioFailedCount: number;
+  previewFallbackCount: number;
+  usedPreviewFallback: boolean;
+}
+
 export async function runDiscographyZipJob(params: {
   jobId: string;
   artist: ArtistSummary;
@@ -203,7 +244,7 @@ export async function runDiscographyZipJob(params: {
   sourceLabel: string;
   signal: AbortSignal;
   onUpdate: (patch: Partial<DownloadJob>) => void;
-  onComplete: (archive: SavedArchive) => void;
+  onComplete: (archive: SavedArchive, meta: DownloadCompletionMeta) => void;
 }): Promise<void> {
   const { jobId, artist, albums, settings, sourceLabel, signal, onUpdate, onComplete } = params;
   const logs: DownloadLogEntry[] = [];
@@ -283,10 +324,15 @@ export async function runDiscographyZipJob(params: {
   });
 
   const tasks: FileTask[] = [...artworkTasks, ...audioTasks];
+  const hasPreviewCandidates = audioTasks.some((t) => Boolean(t.previewFallbackUrl));
   let completedFiles = 0;
   let failedFiles = 0;
   let retriedFiles = 0;
   let bytesDownloaded = 0;
+  let audioSavedCount = 0;
+  let audioFailedCount = 0;
+  let previewFallbackCount = 0;
+  let pipedUnavailableReason: string | null = null;
   const totalFiles = tasks.length;
 
   pushLog(`Preparing ${albums.length} ${albums.length === 1 ? 'release' : 'releases'} (${totalFiles} media files)`);
@@ -298,6 +344,11 @@ export async function runDiscographyZipJob(params: {
     failedFiles: 0,
     retriedFiles: 0,
     bytesDownloaded: 0,
+    audioTotalCount: audioTasks.length,
+    audioSavedCount: 0,
+    audioFailedCount: 0,
+    previewFallbackCount: 0,
+    canRetryWithPreviews: hasPreviewCandidates,
     overallPercent: totalFiles > 0 ? 1 : 40,
     currentFile: tasks[0]?.label || 'metadata',
     logs: [...logs],
@@ -310,6 +361,9 @@ export async function runDiscographyZipJob(params: {
       failedFiles,
       retriedFiles,
       bytesDownloaded,
+      audioSavedCount,
+      audioFailedCount,
+      previewFallbackCount,
       overallPercent: Math.min(72, Math.round(ratio * 72)),
       currentFile,
       logs: [...logs],
@@ -330,94 +384,66 @@ export async function runDiscographyZipJob(params: {
     return await entry.async('arraybuffer');
   };
 
-  const runBatch = async (batch: FileTask[]) => {
-    if (batch.length === 0) return;
-    let cursor = 0;
-    const workerCount = Math.max(1, Math.min(settings.concurrency, batch.length));
+  const pipedMaxRetries = settings.pipedAutoFailover ? 0 : Math.min(settings.maxRetries, 1);
 
-    const runWorker = async () => {
-      while (cursor < batch.length) {
-        if (signal.aborted) {
-          throw new DOMException('Cancelled', 'AbortError');
+  const processSingleTask = async (task: FileTask) => {
+    if (signal.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+
+    const album = savedAlbums[task.albumIndex];
+    const albumFolder = rootFolder.folder(album.folderName)!;
+
+    try {
+      let buffer: ArrayBuffer;
+      let resolvedExt: string | undefined;
+      let downloadedFromPiped = false;
+      let fellBackToPreview = false;
+
+      if (task.kind === 'artwork' && task.url.startsWith('data:image/')) {
+        buffer = await dataUrlToArrayBuffer(task.url);
+      } else if (task.kind === 'artwork') {
+        buffer = await fetchMediaWithDirectFallback(
+          buildCoverProxyUrl(task.url),
+          task.url,
+          settings.maxRetries,
+          signal,
+          (attempt, errText) => {
+            retriedFiles += 1;
+            pushLog(`Retry ${attempt}/${settings.maxRetries} for ${task.label} (${errText})`, 'retry');
+            emitProgress(task.label);
+          },
+        );
+      } else if (task.localBlobId) {
+        const localBlob = await getMixerAudioBlob(task.localBlobId);
+        if (!localBlob) {
+          throw new Error('Uploaded audio file not found in browser storage');
         }
-        const task = batch[cursor];
-        cursor += 1;
-
-        const album = savedAlbums[task.albumIndex];
-        const albumFolder = rootFolder.folder(album.folderName)!;
-
-        try {
-          let buffer: ArrayBuffer;
-          let resolvedExt: string | undefined;
-          let downloadedFromPiped = false;
-          let fellBackToPreview = false;
-
-          if (task.kind === 'artwork' && task.url.startsWith('data:image/')) {
-            buffer = await dataUrlToArrayBuffer(task.url);
-          } else if (task.kind === 'artwork') {
-            buffer = await fetchWithRetry(
-              buildCoverProxyUrl(task.url),
-              settings.maxRetries,
-              signal,
-              (attempt, errText) => {
-                retriedFiles += 1;
-                pushLog(`Retry ${attempt}/${settings.maxRetries} for ${task.label} (${errText})`, 'retry');
-                emitProgress(task.label);
-              },
-            );
-          } else if (task.localBlobId) {
-            const localBlob = await getMixerAudioBlob(task.localBlobId);
-            if (!localBlob) {
-              throw new Error('Uploaded audio file not found in browser storage');
-            }
-            buffer = await localBlob.arrayBuffer();
-          } else if (task.originArchiveId && task.originZipPath) {
-            const localBuffer = await getLocalZipTrackBuffer(task.originArchiveId, task.originZipPath);
-            if (localBuffer) {
-              buffer = localBuffer;
-            } else if (settings.apiSource === 'piped' && task.trackIndex !== undefined) {
-              const track = album.tracks[task.trackIndex];
-              const pipedUrl = buildPipedStreamPath({
-                artist: track.artistName || album.artistName || artist.name,
-                title: track.title,
-                durationMs: track.durationMs,
-                videoId: task.pipedVideoId,
-                instanceUrl: settings.pipedInstanceUrl,
-                autoFailover: settings.pipedAutoFailover,
-                download: true,
-              });
-              const res = await fetchBufferWithRetry(
-                pipedUrl,
-                Math.min(settings.maxRetries, 2),
-                signal,
-                (attempt, errText) => {
-                  retriedFiles += 1;
-                  pushLog(`Retry ${attempt} via Piped for ${task.label} (${errText})`, 'retry');
-                  emitProgress(task.label);
-                },
-              );
-              buffer = res.buffer;
-              resolvedExt = res.headers.get('X-Piped-Extension') || undefined;
-              downloadedFromPiped = true;
-            } else if (task.url) {
-              buffer = await fetchWithRetry(
-                buildProxyUrl(task.url, settings),
+        buffer = await localBlob.arrayBuffer();
+      } else if (task.originArchiveId && task.originZipPath) {
+        const localBuffer = await getLocalZipTrackBuffer(task.originArchiveId, task.originZipPath);
+        if (localBuffer) {
+          buffer = localBuffer;
+        } else if (settings.apiSource === 'piped' && task.trackIndex !== undefined) {
+          const track = album.tracks[task.trackIndex];
+          if (pipedUnavailableReason) {
+            if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
+              buffer = await fetchMediaWithDirectFallback(
+                buildProxyUrl(task.previewFallbackUrl, settings),
+                task.previewFallbackUrl,
                 settings.maxRetries,
                 signal,
                 (attempt, errText) => {
                   retriedFiles += 1;
-                  pushLog(`Retry ${attempt}/${settings.maxRetries} for ${task.label} (${errText})`, 'retry');
+                  pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
                   emitProgress(task.label);
                 },
               );
+              fellBackToPreview = true;
             } else {
-              throw new Error('Local track file not found');
+              throw new Error(pipedUnavailableReason);
             }
-          } else if (
-            task.trackIndex !== undefined &&
-            (Boolean(task.pipedVideoId) || settings.apiSource === 'piped')
-          ) {
-            const track = album.tracks[task.trackIndex];
+          } else {
             const pipedUrl = buildPipedStreamPath({
               artist: track.artistName || album.artistName || artist.name,
               title: track.title,
@@ -430,7 +456,7 @@ export async function runDiscographyZipJob(params: {
             try {
               const res = await fetchBufferWithRetry(
                 pipedUrl,
-                Math.min(settings.maxRetries, 2),
+                pipedMaxRetries,
                 signal,
                 (attempt, errText) => {
                   retriedFiles += 1;
@@ -440,23 +466,25 @@ export async function runDiscographyZipJob(params: {
               );
               buffer = res.buffer;
               resolvedExt = res.headers.get('X-Piped-Extension') || undefined;
-              const videoIdHeader = res.headers.get('X-Piped-Video-Id');
-              const qualityHeader = res.headers.get('X-Piped-Quality');
-              if (videoIdHeader) track.pipedVideoId = videoIdHeader;
-              if (qualityHeader) track.streamQuality = qualityHeader;
               downloadedFromPiped = true;
             } catch (pipedErr) {
-              if (
-                pipedErr instanceof DOMException &&
-                pipedErr.name === 'AbortError'
-              ) {
+              if (pipedErr instanceof DOMException && pipedErr.name === 'AbortError') {
                 throw pipedErr;
               }
+              const reason = pipedErr instanceof Error ? pipedErr.message : 'Piped unavailable';
+              if (isPipedInstanceUnavailableError(reason) && !pipedUnavailableReason) {
+                pipedUnavailableReason = reason;
+                pushLog(
+                  settings.pipedFallbackToPreview && task.previewFallbackUrl
+                    ? `Piped unavailable (${reason}) — switching remaining tracks to 30s catalog previews`
+                    : `Piped unavailable (${reason})`,
+                  'retry',
+                );
+              }
               if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
-                const reason = pipedErr instanceof Error ? pipedErr.message : 'Piped unavailable';
-                pushLog(`Piped failed for ${task.label} (${reason}) — saving 30s preview`, 'retry');
-                buffer = await fetchWithRetry(
+                buffer = await fetchMediaWithDirectFallback(
                   buildProxyUrl(task.previewFallbackUrl, settings),
+                  task.previewFallbackUrl,
                   settings.maxRetries,
                   signal,
                   (attempt, errText) => {
@@ -470,98 +498,212 @@ export async function runDiscographyZipJob(params: {
                 throw pipedErr;
               }
             }
-          } else {
-            buffer = await fetchWithRetry(
-              buildProxyUrl(task.url, settings),
+          }
+        } else if (task.url) {
+          buffer = await fetchMediaWithDirectFallback(
+            buildProxyUrl(task.url, settings),
+            task.url,
+            settings.maxRetries,
+            signal,
+            (attempt, errText) => {
+              retriedFiles += 1;
+              pushLog(`Retry ${attempt}/${settings.maxRetries} for ${task.label} (${errText})`, 'retry');
+              emitProgress(task.label);
+            },
+          );
+        } else {
+          throw new Error('Local track file not found');
+        }
+      } else if (
+        task.trackIndex !== undefined &&
+        (Boolean(task.pipedVideoId) || settings.apiSource === 'piped')
+      ) {
+        const track = album.tracks[task.trackIndex];
+        if (pipedUnavailableReason) {
+          if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
+            buffer = await fetchMediaWithDirectFallback(
+              buildProxyUrl(task.previewFallbackUrl, settings),
+              task.previewFallbackUrl,
               settings.maxRetries,
               signal,
               (attempt, errText) => {
                 retriedFiles += 1;
-                pushLog(`Retry ${attempt}/${settings.maxRetries} for ${task.label} (${errText})`, 'retry');
+                pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
                 emitProgress(task.label);
               },
             );
+            fellBackToPreview = true;
+          } else {
+            throw new Error(pipedUnavailableReason);
           }
-
-          bytesDownloaded += buffer.byteLength;
-          if (task.kind === 'artwork') {
-            const artBytes = new Uint8Array(buffer);
-            albumCoverBytes.set(task.albumIndex, artBytes);
-            if (settings.includeArtwork) {
-              albumFolder.file('cover.jpg', artBytes);
-              album.coverZipPath = task.zipPath;
+        } else {
+          const pipedUrl = buildPipedStreamPath({
+            artist: track.artistName || album.artistName || artist.name,
+            title: track.title,
+            durationMs: track.durationMs,
+            videoId: task.pipedVideoId,
+            instanceUrl: settings.pipedInstanceUrl,
+            autoFailover: settings.pipedAutoFailover,
+            download: true,
+          });
+          try {
+            const res = await fetchBufferWithRetry(
+              pipedUrl,
+              pipedMaxRetries,
+              signal,
+              (attempt, errText) => {
+                retriedFiles += 1;
+                pushLog(`Retry ${attempt} via Piped for ${task.label} (${errText})`, 'retry');
+                emitProgress(task.label);
+              },
+            );
+            buffer = res.buffer;
+            resolvedExt = res.headers.get('X-Piped-Extension') || undefined;
+            const videoIdHeader = res.headers.get('X-Piped-Video-Id');
+            const qualityHeader = res.headers.get('X-Piped-Quality');
+            if (videoIdHeader) track.pipedVideoId = videoIdHeader;
+            if (qualityHeader) track.streamQuality = qualityHeader;
+            downloadedFromPiped = true;
+          } catch (pipedErr) {
+            if (pipedErr instanceof DOMException && pipedErr.name === 'AbortError') {
+              throw pipedErr;
             }
-          } else if (task.trackIndex !== undefined) {
-            const track = album.tracks[task.trackIndex];
-            if (downloadedFromPiped) {
-              track.isPreview = false;
-              track.sourceType = 'piped';
-              if (resolvedExt && /^[a-z0-9]{2,5}$/i.test(resolvedExt)) {
-                track.fileExtension = resolvedExt.toLowerCase();
-              }
-            } else if (fellBackToPreview) {
-              track.isPreview = true;
-              track.sourceType = 'preview';
-            }
-
-            const multiDisc = (album.discCount || 1) > 1;
-            const fileName = formatTrackFileName(track, multiDisc);
-            track.zipPath = `${rootFolderName}/${album.folderName}/${fileName}`;
-            let fileData: Uint8Array | ArrayBuffer = buffer;
-
-            if (settings.embedAudioTags && (track.fileExtension === 'm4a' || track.fileExtension === 'mp3')) {
-              const discNum = Math.max(1, track.discNumber || 1);
-              const totalDiscs = Math.max(
-                album.discCount || 1,
-                ...album.tracks.map((t) => t.discNumber || 1),
+            const reason = pipedErr instanceof Error ? pipedErr.message : 'Piped unavailable';
+            if (isPipedInstanceUnavailableError(reason) && !pipedUnavailableReason) {
+              pipedUnavailableReason = reason;
+              pushLog(
+                settings.pipedFallbackToPreview && task.previewFallbackUrl
+                  ? `Piped unavailable (${reason}) — switching remaining tracks to 30s catalog previews`
+                  : `Piped unavailable (${reason})`,
+                'retry',
               );
-              const tracksOnDisc = album.tracks.filter(
-                (t) => Math.max(1, t.discNumber || 1) === discNum,
-              );
-              const totalTracksForDisc =
-                totalDiscs > 1
-                  ? Math.max(
-                      tracksOnDisc.length,
-                      ...tracksOnDisc.map((t) => t.trackNumber || 1),
-                    )
-                  : Math.max(album.trackCount || 0, album.tracks.length);
-
-              fileData = embedAudioMetadata(buffer, track.fileExtension, {
-                title: track.title,
-                artist: track.artistName || album.artistName || artist.name,
-                albumArtist: album.artistName || artist.name,
-                album: album.title,
-                year: album.year,
-                releaseDate: album.releaseDate,
-                genre: album.genre || artist.genre,
-                trackNumber: track.trackNumber || task.trackIndex + 1,
-                totalTracks: totalTracksForDisc,
-                discNumber: discNum,
-                totalDiscs,
-                copyright: album.copyright,
-                isCompilation: album.releaseType === 'compilation',
-                coverData: albumCoverBytes.get(task.albumIndex),
-              });
             }
-
-            albumFolder.file(fileName, fileData);
-            track.sizeBytes = fileData instanceof Uint8Array ? fileData.byteLength : fileData.byteLength;
-            album.audioFilesCount += 1;
+            if (settings.pipedFallbackToPreview && task.previewFallbackUrl) {
+              buffer = await fetchMediaWithDirectFallback(
+                buildProxyUrl(task.previewFallbackUrl, settings),
+                task.previewFallbackUrl,
+                settings.maxRetries,
+                signal,
+                (attempt, errText) => {
+                  retriedFiles += 1;
+                  pushLog(`Retry ${attempt}/${settings.maxRetries} preview for ${task.label} (${errText})`, 'retry');
+                  emitProgress(task.label);
+                },
+              );
+              fellBackToPreview = true;
+            } else {
+              throw pipedErr;
+            }
           }
-          completedFiles += 1;
-          emitProgress(task.label);
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            throw err;
-          }
-          failedFiles += 1;
-          if (task.kind === 'audio') {
-            album.failedTracksCount += 1;
-          }
-          const reason = err instanceof Error ? err.message : 'Unknown error';
-          pushLog(`Skipped ${task.label}: ${reason}`, 'error');
-          emitProgress(task.label);
         }
+      } else {
+        buffer = await fetchMediaWithDirectFallback(
+          buildProxyUrl(task.url, settings),
+          task.url,
+          settings.maxRetries,
+          signal,
+          (attempt, errText) => {
+            retriedFiles += 1;
+            pushLog(`Retry ${attempt}/${settings.maxRetries} for ${task.label} (${errText})`, 'retry');
+            emitProgress(task.label);
+          },
+        );
+      }
+
+      bytesDownloaded += buffer.byteLength;
+      if (task.kind === 'artwork') {
+        const artBytes = new Uint8Array(buffer);
+        albumCoverBytes.set(task.albumIndex, artBytes);
+        if (settings.includeArtwork) {
+          albumFolder.file('cover.jpg', artBytes);
+          album.coverZipPath = task.zipPath;
+        }
+      } else if (task.trackIndex !== undefined) {
+        const track = album.tracks[task.trackIndex];
+        if (downloadedFromPiped) {
+          track.isPreview = false;
+          track.sourceType = 'piped';
+          if (resolvedExt && /^[a-z0-9]{2,5}$/i.test(resolvedExt)) {
+            track.fileExtension = resolvedExt.toLowerCase();
+          }
+        } else if (fellBackToPreview) {
+          track.isPreview = true;
+          track.sourceType = 'preview';
+          previewFallbackCount += 1;
+        }
+
+        const multiDisc = (album.discCount || 1) > 1;
+        const fileName = formatTrackFileName(track, multiDisc);
+        track.zipPath = `${rootFolderName}/${album.folderName}/${fileName}`;
+        let fileData: Uint8Array | ArrayBuffer = buffer;
+
+        if (settings.embedAudioTags && (track.fileExtension === 'm4a' || track.fileExtension === 'mp3')) {
+          const discNum = Math.max(1, track.discNumber || 1);
+          const totalDiscs = Math.max(
+            album.discCount || 1,
+            ...album.tracks.map((t) => t.discNumber || 1),
+          );
+          const tracksOnDisc = album.tracks.filter(
+            (t) => Math.max(1, t.discNumber || 1) === discNum,
+          );
+          const totalTracksForDisc =
+            totalDiscs > 1
+              ? Math.max(
+                  tracksOnDisc.length,
+                  ...tracksOnDisc.map((t) => t.trackNumber || 1),
+                )
+              : Math.max(album.trackCount || 0, album.tracks.length);
+
+          fileData = embedAudioMetadata(buffer, track.fileExtension, {
+            title: track.title,
+            artist: track.artistName || album.artistName || artist.name,
+            albumArtist: album.artistName || artist.name,
+            album: album.title,
+            year: album.year,
+            releaseDate: album.releaseDate,
+            genre: album.genre || artist.genre,
+            trackNumber: track.trackNumber || task.trackIndex + 1,
+            totalTracks: totalTracksForDisc,
+            discNumber: discNum,
+            totalDiscs,
+            copyright: album.copyright,
+            isCompilation: album.releaseType === 'compilation',
+            coverData: albumCoverBytes.get(task.albumIndex),
+          });
+        }
+
+        albumFolder.file(fileName, fileData);
+        track.sizeBytes = fileData instanceof Uint8Array ? fileData.byteLength : fileData.byteLength;
+        album.audioFilesCount += 1;
+        audioSavedCount += 1;
+      }
+      completedFiles += 1;
+      emitProgress(task.label);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      failedFiles += 1;
+      if (task.kind === 'audio') {
+        album.failedTracksCount += 1;
+        audioFailedCount += 1;
+      }
+      const reason = err instanceof Error ? err.message : 'Unknown error';
+      pushLog(`Skipped ${task.label}: ${reason}`, 'error');
+      emitProgress(task.label);
+    }
+  };
+
+  const runBatch = async (batch: FileTask[]) => {
+    if (batch.length === 0) return;
+    let cursor = 0;
+    const workerCount = Math.max(1, Math.min(settings.concurrency, batch.length));
+
+    const runWorker = async () => {
+      while (cursor < batch.length) {
+        const task = batch[cursor];
+        cursor += 1;
+        await processSingleTask(task);
       }
     };
 
@@ -579,8 +721,33 @@ export async function runDiscographyZipJob(params: {
             ? 'Downloading & tagging tracks for iTunes'
             : 'Downloading tracks',
     });
+
+    const firstPipedIndex = audioTasks.findIndex(
+      (t) => !t.localBlobId && !t.originArchiveId && (Boolean(t.pipedVideoId) || settings.apiSource === 'piped'),
+    );
+
+    if (firstPipedIndex >= 0) {
+      // Probe Piped with the first track before spawning concurrent workers
+      const firstPipedTask = audioTasks[firstPipedIndex];
+      await processSingleTask(firstPipedTask);
+
+      const remaining = audioTasks.filter((_, idx) => idx !== firstPipedIndex);
+      if (pipedUnavailableReason && !settings.pipedFallbackToPreview) {
+        onUpdate({ logs: [...logs] });
+        throw new Error(
+          hasPreviewCandidates
+            ? `No audio files could be downloaded because Piped is currently unavailable (${pipedUnavailableReason}). Click "Download 30s Previews" to save playable tracks, or configure a working Piped instance in Settings.`
+            : `No audio files could be downloaded because Piped is currently unavailable (${pipedUnavailableReason}). Configure a working Piped instance in Settings and retry.`,
+        );
+      }
+      if (pipedUnavailableReason && settings.pipedFallbackToPreview) {
+        onUpdate({ phaseLabel: 'Downloading 30s catalog previews (Piped unavailable)' });
+      }
+      await runBatch(remaining);
+    } else {
+      await runBatch(audioTasks);
+    }
   }
-  await runBatch(audioTasks);
 
   if (signal.aborted) {
     throw new DOMException('Cancelled', 'AbortError');
@@ -612,6 +779,8 @@ export async function runDiscographyZipJob(params: {
               durationMs: t.durationMs,
               file: t.zipPath ? t.zipPath.split('/').pop() : undefined,
               sizeBytes: t.sizeBytes,
+              isPreview: Boolean(t.isPreview),
+              sourceType: t.sourceType,
             })),
           },
           null,
@@ -652,6 +821,25 @@ export async function runDiscographyZipJob(params: {
         null,
         2,
       ),
+    );
+  }
+
+  if (audioTasks.length > 0 && audioSavedCount === 0) {
+    const baseReason = pipedUnavailableReason
+      ? `Piped is currently unavailable (${pipedUnavailableReason}).`
+      : 'None of the audio tracks could be fetched from the selected source.';
+    onUpdate({
+      audioTotalCount: audioTasks.length,
+      audioSavedCount: 0,
+      audioFailedCount,
+      previewFallbackCount,
+      canRetryWithPreviews: hasPreviewCandidates,
+      logs: [...logs],
+    });
+    throw new Error(
+      hasPreviewCandidates
+        ? `No audio files could be downloaded. ${baseReason} Click "Download 30s Previews" to save playable tracks, or update your audio source in Settings.`
+        : `No audio files could be downloaded. ${baseReason} Check your audio source in Settings and try again.`,
     );
   }
 
@@ -700,9 +888,31 @@ export async function runDiscographyZipJob(params: {
     logs: [...logs],
   });
 
+  const totalAudioFiles = savedAlbums.reduce((acc, a) => acc + a.audioFilesCount, 0);
+  const usedPreviewFallback = previewFallbackCount > 0;
+  const effectiveSourceLabel =
+    usedPreviewFallback && previewFallbackCount === totalAudioFiles
+      ? 'Open Music Catalog (30s Previews)'
+      : sourceLabel;
+
+  const completionPhaseLabel =
+    audioFailedCount > 0
+      ? 'Saved with skipped tracks'
+      : usedPreviewFallback
+        ? previewFallbackCount === totalAudioFiles
+          ? 'Saved 30s previews (Piped unavailable)'
+          : 'Saved (mixed full audio & 30s previews)'
+        : 'Saved to local storage';
+
+  const completionNotice =
+    usedPreviewFallback && pipedUnavailableReason
+      ? `Piped was unavailable, so ${previewFallbackCount} playable 30s catalog preview ${previewFallbackCount === 1 ? 'track was' : 'tracks were'} saved instead. Add a working Piped instance in Settings for full-length songs.`
+      : audioFailedCount > 0
+        ? `${audioFailedCount} of ${audioTasks.length} audio tracks could not be downloaded.`
+        : undefined;
+
   const archiveId = `${artist.id}-${Date.now()}`;
   const totalTrackCount = savedAlbums.reduce((acc, a) => acc + a.tracks.length, 0);
-  const totalAudioFiles = savedAlbums.reduce((acc, a) => acc + a.audioFilesCount, 0);
 
   const archiveRecord: SavedArchive = {
     id: archiveId,
@@ -714,7 +924,7 @@ export async function runDiscographyZipJob(params: {
     trackCount: totalTrackCount,
     audioFileCount: totalAudioFiles,
     savedAt: nowIso(),
-    sourceLabel,
+    sourceLabel: effectiveSourceLabel,
     coverUrl: savedAlbums.find((a) => a.artworkUrl)?.artworkUrl || artist.artworkUrl,
     folderTemplate: settings.folderTemplate,
     albums: savedAlbums,
@@ -727,14 +937,21 @@ export async function runDiscographyZipJob(params: {
   }
 
   pushLog(
-    `Saved ${zipFileName} (${totalAudioFiles} audio files, ${failedFiles} skipped)`,
-    'done',
+    `Saved ${zipFileName} (${totalAudioFiles} audio files${previewFallbackCount > 0 ? `, ${previewFallbackCount} 30s previews` : ''}, ${failedFiles} skipped)`,
+    audioFailedCount > 0 || usedPreviewFallback ? 'retry' : 'done',
   );
 
   onUpdate({
     status: 'completed',
-    phaseLabel: 'Saved to local storage',
+    phaseLabel: completionPhaseLabel,
+    errorMessage: completionNotice,
     archiveId,
+    audioTotalCount: audioTasks.length,
+    audioSavedCount: totalAudioFiles,
+    audioFailedCount,
+    previewFallbackCount,
+    usedPreviewFallback,
+    canRetryWithPreviews: hasPreviewCandidates,
     zipSizeBytes: zipBlob.size,
     compressionPercent: 100,
     overallPercent: 100,
@@ -742,5 +959,11 @@ export async function runDiscographyZipJob(params: {
     logs: [...logs],
   });
 
-  onComplete(archiveRecord);
+  onComplete(archiveRecord, {
+    audioTotalCount: audioTasks.length,
+    audioSavedCount: totalAudioFiles,
+    audioFailedCount,
+    previewFallbackCount,
+    usedPreviewFallback,
+  });
 }

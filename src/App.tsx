@@ -228,9 +228,15 @@ export default function App() {
   }, []);
 
   const handleStartDownload = useCallback(
-    (artist: ArtistSummary, albums: AlbumItem[], sourceLabel: string) => {
+    (
+      artist: ArtistSummary,
+      albums: AlbumItem[],
+      sourceLabel: string,
+      overrideSettings?: AppSettings,
+    ) => {
       if (albums.length === 0) return;
 
+      const effectiveSettings = overrideSettings || settings;
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const controller = new AbortController();
       abortControllersRef.current.set(jobId, controller);
@@ -267,18 +273,35 @@ export default function App() {
         jobId,
         artist,
         albums,
-        settings,
+        settings: effectiveSettings,
         sourceLabel,
         signal: controller.signal,
         onUpdate: (patch) => patchJob(jobId, patch),
-        onComplete: (archive) => {
+        onComplete: (archive, meta) => {
           abortControllersRef.current.delete(jobId);
           setArchives((prev) => [archive, ...prev.filter((a) => a.id !== archive.id)]);
-          showToast(
-            `Saved ${archive.artist.name} (${archive.albumCount} ${
-              archive.albumCount === 1 ? 'album folder' : 'album folders'
-            }) to local storage.`,
-          );
+          if (meta.audioTotalCount > 0 && meta.audioSavedCount === 0) {
+            showToast(
+              `Saved ${archive.artist.name} with 0 audio files — Piped was unavailable.`,
+              'error',
+            );
+          } else if (meta.usedPreviewFallback) {
+            showToast(
+              `Saved ${meta.audioSavedCount} 30s preview ${
+                meta.audioSavedCount === 1 ? 'track' : 'tracks'
+              } for ${archive.artist.name} (Piped was unavailable).`,
+            );
+          } else if (meta.audioFailedCount > 0) {
+            showToast(
+              `Saved ${meta.audioSavedCount}/${meta.audioTotalCount} audio tracks for ${archive.artist.name} (${meta.audioFailedCount} skipped).`,
+            );
+          } else {
+            showToast(
+              `Saved ${archive.artist.name} (${archive.albumCount} ${
+                archive.albumCount === 1 ? 'album folder' : 'album folders'
+              }) to local storage.`,
+            );
+          }
         },
       }).catch((err) => {
         abortControllersRef.current.delete(jobId);
@@ -313,6 +336,16 @@ export default function App() {
   const handleRetryJob = (job: DownloadJob) => {
     setJobs((prev) => prev.filter((j) => j.id !== job.id));
     handleStartDownload(job.artist, job.albums, activeSourceLabel);
+  };
+
+  const handleRetryWithPreviews = (job: DownloadJob) => {
+    setJobs((prev) => prev.filter((j) => j.id !== job.id));
+    handleStartDownload(
+      job.artist,
+      job.albums,
+      'Open Music Catalog (30s Previews)',
+      { ...settings, apiSource: 'open-catalog' },
+    );
   };
 
   const handleRemoveJob = (jobId: string) => {
@@ -649,11 +682,13 @@ export default function App() {
               jobs={jobs}
               onCancelJob={handleCancelJob}
               onRetryJob={handleRetryJob}
+              onRetryWithPreviews={handleRetryWithPreviews}
               onRemoveJob={handleRemoveJob}
               onOpenArchive={handleOpenArchiveById}
               onDownloadArchiveById={handleDownloadArchiveById}
               onClearFinished={handleClearFinishedJobs}
               onGoDiscover={() => setActiveSection('discover')}
+              onOpenSettings={() => setSettingsOpen(true)}
             />
           )}
         </main>

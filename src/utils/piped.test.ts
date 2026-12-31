@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildPipedStreamPath,
   extractPipedVideoId,
+  isPipedInstanceUnavailableError,
   parsePipedInstancesMarkdown,
   pickBestPipedAudioStream,
   scorePipedSearchCandidate,
@@ -128,3 +129,18 @@ test('buildPipedStreamPath encodes track metadata and download flag cleanly', ()
   assert.ok(path.includes('download=1'));
   assert.ok(path.includes('failover=1'));
 });
+
+test('isPipedInstanceUnavailableError identifies outage responses without flagging track-level errors', () => {
+  assert.equal(
+    isPipedInstanceUnavailableError(
+      'Could not find a working Piped match (pipedapi.kavin.rocks: HTTP 525; pipedapi.leptons.xyz: HTTP 502)',
+    ),
+    true,
+  );
+  assert.equal(isPipedInstanceUnavailableError('Piped audio stream error: fetch failed'), true);
+  assert.equal(isPipedInstanceUnavailableError('HTTP 410'), true);
+  assert.equal(isPipedInstanceUnavailableError('API endpoint is unavailable (HTTP 404).'), true);
+  assert.equal(isPipedInstanceUnavailableError('Unsupported media content type.'), false);
+  assert.equal(isPipedInstanceUnavailableError('Local track file not found'), false);
+});
+

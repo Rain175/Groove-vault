@@ -282,7 +282,11 @@ export function DiscoverView({
                 ) : settings.apiSource === 'piped' ? (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="text-[#4ADE80]">Full songs via Piped</span>
+                    <span className={settings.pipedFallbackToPreview ? 'text-[#D99B26]' : 'text-[#4ADE80]'}>
+                      {settings.pipedFallbackToPreview
+                        ? 'Piped full audio (30s fallback if offline)'
+                        : 'Full songs via Piped'}
+                    </span>
                   </>
                 ) : null}
               </p>
@@ -625,7 +629,10 @@ export function DiscoverView({
       {settings.apiSource === 'piped' ? (
         <div className="flex flex-col justify-between gap-3 border-b border-white/8 pb-5 sm:flex-row sm:items-center">
           <p className="text-xs leading-relaxed text-[#9CA3AF]">
-            Using Open Music Catalog metadata paired with <span className="text-[#E5E7EB]">Piped API</span> for full-length song streaming and ZIP downloads (instance: <span className="font-mono text-[#D1D5DB]">{settings.pipedInstanceUrl}</span>).
+            Using Open Music Catalog metadata paired with <span className="text-[#E5E7EB]">Piped API</span> for full-length song streaming and ZIP downloads (instance: <span className="font-mono text-[#D1D5DB]">{settings.pipedInstanceUrl}</span>)
+            {settings.pipedFallbackToPreview
+              ? '. Falls back to playable 30s catalog previews if public Piped instances are offline.'
+              : '.'}
           </p>
           <button
             type="button"

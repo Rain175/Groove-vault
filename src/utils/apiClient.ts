@@ -61,6 +61,68 @@ export async function safeReadJson<T>(res: Response): Promise<SafeJsonResult<T>>
   };
 }
 
+const DIRECT_CORS_MEDIA_HOSTS = [
+  'mzstatic.com',
+  'itunes.apple.com',
+  'coverartarchive.org',
+  'archive.org',
+];
+
+export function isDirectCorsMediaHost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return DIRECT_CORS_MEDIA_HOSTS.some(
+      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function testPipedInstanceDirect(
+  baseUrl: string,
+): Promise<{ ok: boolean; message: string }> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(
+      `${baseUrl}/search?q=${encodeURIComponent('daft punk')}&filter=music_songs`,
+      { signal: controller.signal, headers: { Accept: 'application/json' } },
+    );
+    const latency = Date.now() - startedAt;
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: `Instance responded with HTTP ${res.status} (${latency} ms). Try another Piped instance.`,
+      };
+    }
+    const parsed = await safeReadJson<{ items?: unknown[] }>(res);
+    if (!parsed.isJson || !Array.isArray(parsed.data?.items)) {
+      return {
+        ok: false,
+        message: 'Endpoint responded, but did not return Piped search JSON.',
+      };
+    }
+    return {
+      ok: true,
+      message: `Connected directly (${latency} ms · ${parsed.data.items.length} results). Note: full-song server proxy is unavailable on this deployment.`,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof DOMException && err.name === 'AbortError'
+        ? 'Timed out after 7 seconds.'
+        : err instanceof Error
+          ? err.message
+          : 'Unreachable from browser (network or CORS blocked).';
+    return { ok: false, message: `Could not reach Piped instance: ${msg}` };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 interface ItunesResult {
   wrapperType?: string;
   artistId?: number;

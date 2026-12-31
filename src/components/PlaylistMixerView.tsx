@@ -302,7 +302,16 @@ export function PlaylistMixerView({
       const res = await fetch(`/api/cover-proxy?url=${encodeURIComponent(check.normalized)}`);
       if (!res.ok) {
         const parsed = await safeReadJson<{ error?: string }>(res);
-        throw new Error(parsed.error || `Image host returned HTTP ${res.status}.`);
+        if (!parsed.isJson && res.status === 404) {
+          await new Promise<void>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error('Image URL could not be loaded.'));
+            img.src = check.normalized!;
+          });
+        } else {
+          throw new Error(parsed.error || `Image host returned HTTP ${res.status}.`);
+        }
       }
       onUpdateDraft((prev) => ({
         ...prev,

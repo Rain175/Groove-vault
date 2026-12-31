@@ -136,7 +136,11 @@ export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: A
               error?: string;
             }>(res);
             if (!parsed.ok || !parsed.data?.proxyUrl) {
-              throw new Error(parsed.error || `Piped resolve failed (${res.status}).`);
+              const reason =
+                !parsed.isJson && res.status === 404
+                  ? 'Audio proxy endpoint is unavailable on this deployment.'
+                  : parsed.error || `Piped resolve failed (${res.status}).`;
+              throw new Error(reason);
             }
             if (active) {
               setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');

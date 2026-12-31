@@ -18,24 +18,28 @@ interface DownloadsViewProps {
   jobs: DownloadJob[];
   onCancelJob: (jobId: string) => void;
   onRetryJob: (job: DownloadJob) => void;
+  onRetryWithPreviews: (job: DownloadJob) => void;
   onRemoveJob: (jobId: string) => void;
   onOpenArchive: (archiveId: string) => void;
   onDownloadArchiveById: (archiveId: string) => void;
   onClearFinished: () => void;
   onGoDiscover: () => void;
+  onOpenSettings: () => void;
 }
 
 export function DownloadsView({
   jobs,
   onCancelJob,
   onRetryJob,
+  onRetryWithPreviews,
   onRemoveJob,
   onOpenArchive,
   onDownloadArchiveById,
   onClearFinished,
   onGoDiscover,
+  onOpenSettings,
 }: DownloadsViewProps) {
-  const [expandedLogsId, setExpandedLogsId] = useState<string | null>(null);
+  const [logOverrides, setLogOverrides] = useState<Record<string, boolean>>({});
   const hasFinished = jobs.some(
     (j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled',
   );
@@ -89,7 +93,13 @@ export function DownloadsView({
             job.status === 'downloading' ||
             job.status === 'compressing' ||
             job.status === 'saving';
-          const logsOpen = expandedLogsId === job.id;
+          const hasAudioFailures = (job.audioFailedCount ?? 0) > 0;
+          const usedFallback = Boolean(job.usedPreviewFallback || (job.previewFallbackCount ?? 0) > 0);
+          const isWarningComplete = job.status === 'completed' && (hasAudioFailures || usedFallback);
+          const defaultLogsOpen = job.status === 'failed' || hasAudioFailures;
+          const logsOpen = logOverrides[job.id] ?? defaultLogsOpen;
+          const audioTotal = job.audioTotalCount ?? 0;
+          const audioSaved = job.audioSavedCount ?? 0;
 
           return (
             <article
@@ -109,13 +119,24 @@ export function DownloadsView({
                       <h2 className="truncate text-base font-semibold text-[#F3F4F6]">
                         {job.zipFileName}
                       </h2>
-                      <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[#9CA3AF]">
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#9CA3AF]">
                         <span className="inline-flex items-center gap-1.5 font-medium">
                           {job.status === 'completed' ? (
-                            <>
-                              <CheckCircle2 className="h-3.5 w-3.5 text-[#22C55E]" />
-                              <span className="text-[#4ADE80]">Saved</span>
-                            </>
+                            isWarningComplete ? (
+                              <>
+                                <AlertCircle className="h-3.5 w-3.5 text-[#D99B26]" />
+                                <span className="text-[#F5C563]">
+                                  {hasAudioFailures
+                                    ? 'Saved (partial)'
+                                    : 'Saved (30s previews)'}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="h-3.5 w-3.5 text-[#22C55E]" />
+                                <span className="text-[#4ADE80]">Saved</span>
+                              </>
+                            )
                           ) : job.status === 'failed' || job.status === 'cancelled' ? (
                             <>
                               <AlertCircle className="h-3.5 w-3.5 text-[#EF4444]" />
@@ -130,10 +151,34 @@ export function DownloadsView({
                             </>
                           )}
                         </span>
+                        {audioTotal > 0 ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`tabular-nums ${
+                                audioSaved === 0 && !active
+                                  ? 'text-[#F87171]'
+                                  : hasAudioFailures
+                                    ? 'text-[#F5C563]'
+                                    : ''
+                              }`}
+                            >
+                              {audioSaved}/{audioTotal} audio
+                            </span>
+                          </>
+                        ) : null}
                         <span aria-hidden="true">·</span>
                         <span className="tabular-nums">
                           {job.completedFiles}/{job.totalFiles} files
                         </span>
+                        {job.failedFiles > 0 ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums text-[#F87171]">
+                              {job.failedFiles} skipped
+                            </span>
+                          </>
+                        ) : null}
                         {job.retriedFiles > 0 ? (
                           <>
                             <span aria-hidden="true">·</span>
@@ -170,7 +215,9 @@ export function DownloadsView({
                     <div
                       className={`h-full transition-all duration-200 ${
                         job.status === 'completed'
-                          ? 'bg-[#22C55E]'
+                          ? isWarningComplete
+                            ? 'bg-[#D99B26]'
+                            : 'bg-[#22C55E]'
                           : job.status === 'failed' || job.status === 'cancelled'
                             ? 'bg-[#EF4444]'
                             : 'bg-[#D99B26]'
@@ -186,7 +233,13 @@ export function DownloadsView({
                   ) : null}
 
                   {job.errorMessage ? (
-                    <p className="mt-2 text-xs text-[#F87171]">{job.errorMessage}</p>
+                    <p
+                      className={`mt-2 text-xs leading-relaxed ${
+                        isWarningComplete ? 'text-[#F5C563]' : 'text-[#F87171]'
+                      }`}
+                    >
+                      {job.errorMessage}
+                    </p>
                   ) : null}
 
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
@@ -209,6 +262,15 @@ export function DownloadsView({
                             <Download className="h-3.5 w-3.5" />
                             <span>Save .ZIP</span>
                           </button>
+                          {usedFallback ? (
+                            <button
+                              type="button"
+                              onClick={onOpenSettings}
+                              className="inline-flex whitespace-nowrap items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-[#9CA3AF] transition-colors hover:bg-white/5 hover:text-[#F3F4F6]"
+                            >
+                              <span>Configure Piped</span>
+                            </button>
+                          ) : null}
                         </>
                       ) : active ? (
                         <button
@@ -221,6 +283,16 @@ export function DownloadsView({
                         </button>
                       ) : (
                         <>
+                          {job.canRetryWithPreviews ? (
+                            <button
+                              type="button"
+                              onClick={() => onRetryWithPreviews(job)}
+                              className="inline-flex whitespace-nowrap items-center gap-1.5 rounded-lg bg-[#D99B26] px-3.5 py-1.5 text-xs font-semibold text-[#0B0C0E] transition-colors hover:bg-[#E5AC3D]"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>Download 30s Previews</span>
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             onClick={() => onRetryJob(job)}
@@ -228,6 +300,13 @@ export function DownloadsView({
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
                             <span>Retry</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onOpenSettings}
+                            className="inline-flex whitespace-nowrap items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-[#9CA3AF] transition-colors hover:bg-white/5 hover:text-[#F3F4F6]"
+                          >
+                            <span>Settings</span>
                           </button>
                           <button
                             type="button"
@@ -243,7 +322,9 @@ export function DownloadsView({
                     {job.logs.length > 0 ? (
                       <button
                         type="button"
-                        onClick={() => setExpandedLogsId(logsOpen ? null : job.id)}
+                        onClick={() =>
+                          setLogOverrides((prev) => ({ ...prev, [job.id]: !logsOpen }))
+                        }
                         aria-expanded={logsOpen}
                         className="inline-flex items-center gap-1 text-xs font-medium text-[#9CA3AF] hover:text-[#F3F4F6]"
                       >
