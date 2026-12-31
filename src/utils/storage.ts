@@ -87,6 +87,18 @@ export function loadSettings(): AppSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      pipedInstanceUrl:
+        typeof parsed.pipedInstanceUrl === 'string' && parsed.pipedInstanceUrl.trim()
+          ? parsed.pipedInstanceUrl.trim()
+          : DEFAULT_SETTINGS.pipedInstanceUrl,
+      pipedAutoFailover:
+        typeof parsed.pipedAutoFailover === 'boolean'
+          ? parsed.pipedAutoFailover
+          : DEFAULT_SETTINGS.pipedAutoFailover,
+      pipedFallbackToPreview:
+        typeof parsed.pipedFallbackToPreview === 'boolean'
+          ? parsed.pipedFallbackToPreview
+          : DEFAULT_SETTINGS.pipedFallbackToPreview,
       concurrency: Math.min(6, Math.max(1, Number(parsed.concurrency) || DEFAULT_SETTINGS.concurrency)),
       maxRetries: Math.min(5, Math.max(0, Number(parsed.maxRetries ?? DEFAULT_SETTINGS.maxRetries))),
     };

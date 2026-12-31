@@ -1,10 +1,17 @@
 export type ReleaseType = 'album' | 'ep' | 'single' | 'compilation';
 
-export type ApiSourceMode = 'open-catalog' | 'kadhan-custom';
+export type ApiSourceMode = 'piped' | 'open-catalog' | 'kadhan-custom';
 
 export type FolderTemplate = 'year-album' | 'index-album-year' | 'album-only';
 
 export type CompressionLevel = 'fast' | 'balanced' | 'maximum';
+
+export interface PipedInstanceInfo {
+  name: string;
+  apiUrl: string;
+  locations?: string;
+  cdn?: boolean;
+}
 
 export interface ArtistSummary {
   id: string;
@@ -32,6 +39,9 @@ export interface TrackItem {
   explicit?: boolean;
   isPreview?: boolean;
   localBlobId?: string;
+  pipedVideoId?: string;
+  streamQuality?: string;
+  sourceType?: 'piped' | 'preview' | 'custom' | 'local';
   fileExtension: string;
 }
 
@@ -63,6 +73,9 @@ export interface DiscographyData {
 
 export interface AppSettings {
   apiSource: ApiSourceMode;
+  pipedInstanceUrl: string;
+  pipedAutoFailover: boolean;
+  pipedFallbackToPreview: boolean;
   customApiBaseUrl: string;
   folderTemplate: FolderTemplate;
   compressionLevel: CompressionLevel;
@@ -76,7 +89,10 @@ export interface AppSettings {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  apiSource: 'open-catalog',
+  apiSource: 'piped',
+  pipedInstanceUrl: 'https://pipedapi.kavin.rocks',
+  pipedAutoFailover: true,
+  pipedFallbackToPreview: false,
   customApiBaseUrl: '',
   folderTemplate: 'year-album',
   compressionLevel: 'balanced',

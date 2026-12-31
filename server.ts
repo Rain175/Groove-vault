@@ -3,13 +3,30 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { Readable } from 'node:stream';
 import {
   classifyReleaseType,
   extractYear,
   isPrivateOrBlockedHost,
   validateCustomApiUrl,
 } from './src/utils/archive.ts';
-import type { AlbumItem, ArtistSummary, DiscographyData, TrackItem } from './src/types/music.ts';
+import {
+  DEFAULT_PIPED_INSTANCE_URL,
+  DEFAULT_PIPED_INSTANCES,
+  extractPipedVideoId,
+  parsePipedInstancesMarkdown,
+  pickBestPipedAudioStream,
+  scorePipedSearchCandidate,
+  type PipedAudioStream,
+  type PipedSearchItem,
+} from './src/utils/piped.ts';
+import type {
+  AlbumItem,
+  ArtistSummary,
+  DiscographyData,
+  PipedInstanceInfo,
+  TrackItem,
+} from './src/types/music.ts';
 
 dotenv.config();
 
@@ -19,6 +36,378 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const REQUEST_TIMEOUT_MS = 12000;
 const MAX_PROXY_BYTES = 60 * 1024 * 1024;
+const PIPED_INSTANCES_DOC_URL =
+  'https://raw.githubusercontent.com/TeamPiped/documentation/main/content/docs/public-instances/index.md';
+const PIPED_INSTANCES_CACHE_TTL_MS = 60 * 60 * 1000;
+const PIPED_MATCH_CACHE_TTL_MS = 30 * 60 * 1000;
+const PIPED_STREAM_CACHE_TTL_MS = 12 * 60 * 1000;
+const PIPED_REQUEST_TIMEOUT_MS = 9000;
+const MAX_CACHE_ENTRIES = 500;
+
+interface CachedPipedMatch {
+  videoId: string;
+  title: string;
+  uploader: string;
+  durationSec: number;
+  instance: string;
+  expiresAt: number;
+}
+
+interface CachedPipedStream {
+  videoId: string;
+  title: string;
+  uploader: string;
+  durationSec: number;
+  instance: string;
+  audioUrl: string;
+  mimeType: string;
+  fileExtension: string;
+  bitrate: number;
+  quality: string;
+  expiresAt: number;
+}
+
+let cachedPipedInstances: { list: PipedInstanceInfo[]; expiresAt: number } | null = null;
+const pipedMatchCache = new Map<string, CachedPipedMatch>();
+const pipedStreamCache = new Map<string, CachedPipedStream>();
+
+function setBoundedCache<T>(map: Map<string, T>, key: string, value: T): void {
+  if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+async function fetchWithSafeRedirects(
+  rawUrl: string,
+  options: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    maxHops?: number;
+  } = {},
+): Promise<Response> {
+  const { headers = {}, timeoutMs = REQUEST_TIMEOUT_MS, maxHops = 3 } = options;
+  let currentUrl = new URL(rawUrl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    for (let hop = 0; hop <= maxHops; hop += 1) {
+      if (currentUrl.protocol !== 'https:' && currentUrl.protocol !== 'http:') {
+        throw new Error('Only http:// and https:// URLs are allowed.');
+      }
+      if (isPrivateOrBlockedHost(currentUrl.hostname)) {
+        throw new Error('Target host is not permitted.');
+      }
+
+      const attempt = await fetch(currentUrl.toString(), {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers,
+      });
+
+      if (attempt.status >= 300 && attempt.status < 400) {
+        const location = attempt.headers.get('location');
+        if (!location || hop === maxHops) {
+          throw new Error('Too many redirects while contacting upstream host.');
+        }
+        currentUrl = new URL(location, currentUrl);
+        continue;
+      }
+
+      return attempt;
+    }
+    throw new Error('Too many redirects while contacting upstream host.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getPipedInstancesList(): Promise<PipedInstanceInfo[]> {
+  if (cachedPipedInstances && cachedPipedInstances.expiresAt > Date.now()) {
+    return cachedPipedInstances.list;
+  }
+  try {
+    const res = await fetchWithSafeRedirects(PIPED_INSTANCES_DOC_URL, {
+      timeoutMs: 6000,
+      headers: { 'User-Agent': 'GrooveVault/1.0', Accept: 'text/plain' },
+    });
+    if (res.ok) {
+      const md = await res.text();
+      const parsed = parsePipedInstancesMarkdown(md);
+      if (parsed.length > 0) {
+        const merged = [...parsed];
+        for (const fallback of DEFAULT_PIPED_INSTANCES) {
+          if (!merged.some((item) => item.apiUrl === fallback.apiUrl)) {
+            merged.push(fallback);
+          }
+        }
+        cachedPipedInstances = {
+          list: merged,
+          expiresAt: Date.now() + PIPED_INSTANCES_CACHE_TTL_MS,
+        };
+        return merged;
+      }
+    }
+  } catch {
+    // Fall back to curated official list below
+  }
+  return DEFAULT_PIPED_INSTANCES;
+}
+
+async function buildCandidatePipedInstances(
+  preferredRaw: string,
+  autoFailover: boolean,
+): Promise<string[]> {
+  const candidates: string[] = [];
+  const pushUnique = (raw: string) => {
+    const check = validateCustomApiUrl(raw);
+    if (check.valid && check.normalized && !candidates.includes(check.normalized)) {
+      candidates.push(check.normalized);
+    }
+  };
+
+  if (preferredRaw.trim()) {
+    const check = validateCustomApiUrl(preferredRaw);
+    if (!check.valid || !check.normalized) {
+      throw new Error(check.error || 'Invalid Piped instance URL.');
+    }
+    candidates.push(check.normalized);
+  } else {
+    pushUnique(DEFAULT_PIPED_INSTANCE_URL);
+  }
+
+  if (autoFailover) {
+    const list = await getPipedInstancesList();
+    for (const item of list) {
+      pushUnique(item.apiUrl);
+    }
+  }
+
+  return candidates.slice(0, autoFailover ? 6 : 1);
+}
+
+async function fetchPipedJson(url: string, timeoutMs = PIPED_REQUEST_TIMEOUT_MS): Promise<unknown> {
+  const res = await fetchWithSafeRedirects(url, {
+    timeoutMs,
+    headers: {
+      'User-Agent': 'GrooveVault/1.0 (Discography Archiver)',
+      Accept: 'application/json',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('json')) {
+    throw new Error(`Unexpected response type (${contentType || 'unknown'})`);
+  }
+  return await res.json();
+}
+
+async function searchPipedOnInstance(
+  baseUrl: string,
+  query: string,
+  filter: 'music_songs' | 'videos',
+): Promise<PipedSearchItem[]> {
+  const data = (await fetchPipedJson(
+    `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=${filter}`,
+  )) as { items?: PipedSearchItem[] };
+  if (!data || !Array.isArray(data.items)) {
+    throw new Error('Malformed Piped search payload');
+  }
+  return data.items;
+}
+
+async function resolvePipedVideoMatch(params: {
+  artist: string;
+  title: string;
+  durationMs?: number;
+  preferredInstance: string;
+  autoFailover: boolean;
+}): Promise<CachedPipedMatch> {
+  const cacheKey = `${params.preferredInstance}::${params.autoFailover ? '1' : '0'}::${params.artist.toLowerCase()}::${params.title.toLowerCase()}::${Math.round((params.durationMs || 0) / 1000)}`;
+  const cached = pipedMatchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached;
+  }
+
+  const instances = await buildCandidatePipedInstances(
+    params.preferredInstance,
+    params.autoFailover,
+  );
+  const query = [params.artist, params.title].filter(Boolean).join(' ').trim();
+  const errors: string[] = [];
+
+  for (const baseUrl of instances) {
+    try {
+      let items = await searchPipedOnInstance(baseUrl, query, 'music_songs');
+      let ranked = items
+        .map((item) => ({
+          item,
+          videoId: extractPipedVideoId(item),
+          score: scorePipedSearchCandidate(item, {
+            artist: params.artist,
+            title: params.title,
+            durationMs: params.durationMs,
+          }),
+        }))
+        .filter((entry) => entry.videoId && entry.score > 10)
+        .sort((a, b) => b.score - a.score);
+
+      if (ranked.length === 0) {
+        items = await searchPipedOnInstance(
+          baseUrl,
+          `${params.artist} - ${params.title}`.trim(),
+          'videos',
+        );
+        ranked = items
+          .map((item) => ({
+            item,
+            videoId: extractPipedVideoId(item),
+            score: scorePipedSearchCandidate(item, {
+              artist: params.artist,
+              title: params.title,
+              durationMs: params.durationMs,
+            }),
+          }))
+          .filter((entry) => entry.videoId && entry.score > 0)
+          .sort((a, b) => b.score - a.score);
+      }
+
+      if (ranked.length > 0) {
+        const best = ranked[0];
+        const match: CachedPipedMatch = {
+          videoId: best.videoId!,
+          title: best.item.title || params.title,
+          uploader: best.item.uploaderName || best.item.author || params.artist,
+          durationSec: typeof best.item.duration === 'number' ? best.item.duration : 0,
+          instance: baseUrl,
+          expiresAt: Date.now() + PIPED_MATCH_CACHE_TTL_MS,
+        };
+        setBoundedCache(pipedMatchCache, cacheKey, match);
+        return match;
+      }
+
+      errors.push(`${new URL(baseUrl).hostname}: no matching track found`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unreachable';
+      errors.push(`${new URL(baseUrl).hostname}: ${msg}`);
+    }
+  }
+
+  throw new Error(
+    `Could not find a working Piped match (${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}). Try switching instances in Settings.`,
+  );
+}
+
+async function resolvePipedAudioStream(params: {
+  videoId?: string;
+  artist?: string;
+  title?: string;
+  durationMs?: number;
+  preferredInstance: string;
+  autoFailover: boolean;
+  forceRefresh?: boolean;
+}): Promise<CachedPipedStream> {
+  let targetVideoId = (params.videoId || '').trim();
+  let matchMeta: { title: string; uploader: string; durationSec: number; instance?: string } = {
+    title: params.title || '',
+    uploader: params.artist || '',
+    durationSec: params.durationMs ? Math.round(params.durationMs / 1000) : 0,
+  };
+
+  if (targetVideoId) {
+    if (!/^[a-zA-Z0-9_-]{6,20}$/.test(targetVideoId)) {
+      throw new Error('Invalid Piped video identifier.');
+    }
+  } else {
+    if (!params.title?.trim()) {
+      throw new Error('Provide either videoId or track title to resolve a Piped stream.');
+    }
+    const matched = await resolvePipedVideoMatch({
+      artist: params.artist || '',
+      title: params.title,
+      durationMs: params.durationMs,
+      preferredInstance: params.preferredInstance,
+      autoFailover: params.autoFailover,
+    });
+    targetVideoId = matched.videoId;
+    matchMeta = {
+      title: matched.title,
+      uploader: matched.uploader,
+      durationSec: matched.durationSec,
+      instance: matched.instance,
+    };
+  }
+
+  const streamKey = `${targetVideoId}::${params.preferredInstance}`;
+  if (!params.forceRefresh) {
+    const cached = pipedStreamCache.get(streamKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached;
+    }
+  }
+
+  const baseCandidates = await buildCandidatePipedInstances(
+    params.preferredInstance,
+    params.autoFailover,
+  );
+  const instances = matchMeta.instance
+    ? [matchMeta.instance, ...baseCandidates.filter((u) => u !== matchMeta.instance)]
+    : baseCandidates;
+
+  const errors: string[] = [];
+  for (const baseUrl of instances) {
+    try {
+      const data = (await fetchPipedJson(
+        `${baseUrl}/streams/${encodeURIComponent(targetVideoId)}`,
+      )) as {
+        title?: string;
+        uploader?: string;
+        duration?: number;
+        audioStreams?: PipedAudioStream[];
+        error?: string;
+        message?: string;
+      };
+
+      if (!data || !Array.isArray(data.audioStreams) || data.audioStreams.length === 0) {
+        errors.push(`${new URL(baseUrl).hostname}: ${data?.message || data?.error || 'no audio streams returned'}`);
+        continue;
+      }
+
+      const best = pickBestPipedAudioStream(data.audioStreams, MAX_PROXY_BYTES);
+      if (!best) {
+        errors.push(`${new URL(baseUrl).hostname}: no compatible audio stream available`);
+        continue;
+      }
+
+      const resolved: CachedPipedStream = {
+        videoId: targetVideoId,
+        title: data.title || matchMeta.title,
+        uploader: data.uploader || matchMeta.uploader,
+        durationSec: typeof data.duration === 'number' ? data.duration : matchMeta.durationSec,
+        instance: baseUrl,
+        audioUrl: best.url,
+        mimeType: best.mimeType,
+        fileExtension: best.fileExtension,
+        bitrate: best.bitrate,
+        quality: best.quality,
+        expiresAt: Date.now() + PIPED_STREAM_CACHE_TTL_MS,
+      };
+      setBoundedCache(pipedStreamCache, streamKey, resolved);
+      return resolved;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unreachable';
+      errors.push(`${new URL(baseUrl).hostname}: ${msg}`);
+    }
+  }
+
+  throw new Error(
+    `Piped instances could not return an audio stream (${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}). Try another instance in Settings.`,
+  );
+}
 
 const MEDIA_HOST_ALLOWLIST = [
   'mzstatic.com',
@@ -443,6 +832,252 @@ async function createServer() {
     res.json({ ok: true, service: 'groovevault' });
   });
 
+  app.get('/api/piped/instances', async (_req, res) => {
+    const instances = await getPipedInstancesList();
+    res.json({ instances, defaultUrl: DEFAULT_PIPED_INSTANCE_URL });
+  });
+
+  app.post('/api/piped/test', async (req, res) => {
+    const rawUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
+    const check = validateCustomApiUrl(rawUrl);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ ok: false, error: check.error || 'Invalid Piped instance URL.' });
+      return;
+    }
+
+    const started = Date.now();
+    try {
+      const probe = await fetchWithSafeRedirects(
+        `${check.normalized}/search?q=test&filter=music_songs`,
+        {
+          timeoutMs: 8000,
+          headers: { Accept: 'application/json', 'User-Agent': 'GrooveVault/1.0' },
+        },
+      );
+      const elapsedMs = Date.now() - started;
+      if (!probe.ok) {
+        res.json({
+          ok: false,
+          status: probe.status,
+          latencyMs: elapsedMs,
+          message: `Instance responded with HTTP ${probe.status} (${elapsedMs} ms). Try another Piped instance.`,
+        });
+        return;
+      }
+      const contentType = (probe.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('json')) {
+        res.json({
+          ok: false,
+          status: probe.status,
+          latencyMs: elapsedMs,
+          message: `Instance did not return JSON (${contentType || 'unknown'}).`,
+        });
+        return;
+      }
+      const data = (await probe.json()) as { items?: unknown[] };
+      const count = Array.isArray(data?.items) ? data.items.length : 0;
+      if (!Array.isArray(data?.items)) {
+        res.json({
+          ok: false,
+          status: probe.status,
+          latencyMs: elapsedMs,
+          message: 'Instance responded, but search payload did not match Piped API format.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        status: probe.status,
+        latencyMs: elapsedMs,
+        message: `Connected (${probe.status}) — returned ${count} songs in ${elapsedMs} ms.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? `Could not reach Piped instance: ${err.message}` : 'Connection failed.',
+      });
+    }
+  });
+
+  app.get('/api/piped/resolve', async (req, res) => {
+    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim().slice(0, 160) : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim().slice(0, 200) : '';
+    const durationMs = Number(req.query.durationMs) || 0;
+    const preferredInstance =
+      typeof req.query.instance === 'string' && req.query.instance.trim()
+        ? req.query.instance.trim()
+        : DEFAULT_PIPED_INSTANCE_URL;
+    const autoFailover = req.query.failover !== '0';
+
+    try {
+      const resolved = await resolvePipedAudioStream({
+        videoId: videoId || undefined,
+        artist,
+        title,
+        durationMs: durationMs > 0 ? durationMs : undefined,
+        preferredInstance,
+        autoFailover,
+      });
+
+      const streamParams = new URLSearchParams({
+        videoId: resolved.videoId,
+        instance: resolved.instance,
+        failover: autoFailover ? '1' : '0',
+      });
+
+      res.json({
+        ok: true,
+        videoId: resolved.videoId,
+        title: resolved.title,
+        uploader: resolved.uploader,
+        durationSec: resolved.durationSec,
+        instance: resolved.instance,
+        mimeType: resolved.mimeType,
+        fileExtension: resolved.fileExtension,
+        bitrate: resolved.bitrate,
+        quality: resolved.quality,
+        proxyUrl: `/api/piped/stream?${streamParams.toString()}`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to resolve full audio via Piped.',
+      });
+    }
+  });
+
+  app.get('/api/piped/stream', async (req, res) => {
+    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim().slice(0, 160) : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim().slice(0, 200) : '';
+    const durationMs = Number(req.query.durationMs) || 0;
+    const preferredInstance =
+      typeof req.query.instance === 'string' && req.query.instance.trim()
+        ? req.query.instance.trim()
+        : DEFAULT_PIPED_INSTANCE_URL;
+    const autoFailover = req.query.failover !== '0';
+    const isDownload = req.query.download === '1';
+
+    let resolved: CachedPipedStream;
+    try {
+      resolved = await resolvePipedAudioStream({
+        videoId: videoId || undefined,
+        artist,
+        title,
+        durationMs: durationMs > 0 ? durationMs : undefined,
+        preferredInstance,
+        autoFailover,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to resolve Piped audio stream.',
+      });
+      return;
+    }
+
+    const fetchUpstreamAudio = async (streamUrl: string): Promise<Response> => {
+      const headers: Record<string, string> = {
+        'User-Agent': 'GrooveVault/1.0 (Discography Archiver)',
+        Accept: 'audio/*,*/*;q=0.8',
+      };
+      if (!isDownload && typeof req.headers.range === 'string' && req.headers.range.trim()) {
+        headers.Range = req.headers.range;
+      }
+      return await fetchWithSafeRedirects(streamUrl, {
+        timeoutMs: 25000,
+        maxHops: 3,
+        headers,
+      });
+    };
+
+    try {
+      let upstream = await fetchUpstreamAudio(resolved.audioUrl);
+
+      // Expired stream URLs commonly return 403/404/410; refresh once from Piped automatically
+      if (!upstream.ok && [403, 404, 410].includes(upstream.status)) {
+        resolved = await resolvePipedAudioStream({
+          videoId: resolved.videoId,
+          preferredInstance: resolved.instance,
+          autoFailover,
+          forceRefresh: true,
+        });
+        upstream = await fetchUpstreamAudio(resolved.audioUrl);
+      }
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(502).json({
+          error: `Piped audio host returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || resolved.mimeType || 'audio/mp4').toLowerCase();
+      const safeTypes = ['audio/', 'application/octet-stream', 'video/mp4', 'video/webm'];
+      if (!safeTypes.some((prefix) => contentType.startsWith(prefix))) {
+        res.status(415).json({ error: 'Upstream Piped stream returned an unsupported content type.' });
+        return;
+      }
+
+      const contentLength = Number(upstream.headers.get('content-length') || 0);
+      if (isDownload && contentLength > MAX_PROXY_BYTES) {
+        res.status(413).json({ error: 'Audio track exceeds 60 MB size limit.' });
+        return;
+      }
+
+      res.setHeader('X-Piped-Video-Id', resolved.videoId);
+      res.setHeader('X-Piped-Extension', resolved.fileExtension);
+      res.setHeader('X-Piped-Bitrate', String(resolved.bitrate || 0));
+      res.setHeader('X-Piped-Quality', resolved.quality);
+      res.setHeader('X-Piped-Instance', resolved.instance);
+      res.setHeader('Content-Type', contentType.startsWith('audio/') ? contentType : resolved.mimeType);
+
+      if (isDownload) {
+        const arrayBuffer = await upstream.arrayBuffer();
+        if (arrayBuffer.byteLength > MAX_PROXY_BYTES) {
+          res.status(413).json({ error: 'Audio track exceeds 60 MB size limit.' });
+          return;
+        }
+        res.setHeader('Content-Length', String(arrayBuffer.byteLength));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(Buffer.from(arrayBuffer));
+        return;
+      }
+
+      res.status(upstream.status);
+      const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
+      res.setHeader('Accept-Ranges', acceptRanges);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (contentLength > 0) res.setHeader('Content-Length', String(contentLength));
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+      req.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Stream interrupted.' });
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? `Piped audio stream error: ${err.message}` : 'Piped audio stream error.',
+        });
+      }
+    }
+  });
+
   app.post('/api/test-endpoint', async (req, res) => {
     const rawUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
     const check = validateCustomApiUrl(rawUrl);
@@ -452,13 +1087,10 @@ async function createServer() {
     }
 
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
-      const probe = await fetch(`${check.normalized}/search?q=rock`, {
-        signal: controller.signal,
+      const probe = await fetchWithSafeRedirects(`${check.normalized}/search?q=rock`, {
+        timeoutMs: 7000,
         headers: { Accept: 'application/json', 'User-Agent': 'GrooveVault/1.0' },
       });
-      clearTimeout(timer);
       res.json({
         ok: probe.ok,
         status: probe.status,
@@ -549,6 +1181,9 @@ async function createServer() {
 
     try {
       const discography = await fetchOpenCatalogDiscography(artistId);
+      if (req.query.mode === 'piped') {
+        discography.sourceLabel = 'Open Music Catalog + Piped Audio';
+      }
       res.json(discography);
     } catch (err) {
       res.status(502).json({
@@ -627,6 +1262,79 @@ async function createServer() {
             err instanceof Error
               ? `Custom Kadhan Rocks API error: ${err.message}`
               : 'Failed to search tracks on custom endpoint.',
+        });
+        return;
+      }
+    }
+
+    if (req.query.mode === 'piped') {
+      const preferredInstance =
+        typeof req.query.instance === 'string' && req.query.instance.trim()
+          ? req.query.instance.trim()
+          : DEFAULT_PIPED_INSTANCE_URL;
+      const autoFailover = req.query.failover !== '0';
+
+      try {
+        const instances = await buildCandidatePipedInstances(preferredInstance, autoFailover);
+        const errors: string[] = [];
+
+        for (const baseUrl of instances) {
+          try {
+            let items = await searchPipedOnInstance(baseUrl, q, 'music_songs');
+            if (items.length === 0) {
+              items = await searchPipedOnInstance(baseUrl, q, 'videos');
+            }
+            const tracks = items
+              .filter((item) => (item.type || 'stream').toLowerCase() === 'stream' && !item.isShort)
+              .map((item) => {
+                const videoId = extractPipedVideoId(item);
+                if (!videoId || !item.title) return null;
+                const streamParams = new URLSearchParams({
+                  videoId,
+                  instance: baseUrl,
+                  failover: autoFailover ? '1' : '0',
+                });
+                const streamUrl = `/api/piped/stream?${streamParams.toString()}`;
+                return {
+                  id: `piped-${videoId}`,
+                  title: item.title,
+                  artistName: (item.uploaderName || item.author || 'Unknown Artist').replace(/\s*-\s*Topic$/i, ''),
+                  albumId: `piped-${videoId}`,
+                  albumTitle: 'Piped Full Audio',
+                  trackNumber: 1,
+                  discNumber: 1,
+                  durationMs: typeof item.duration === 'number' && item.duration > 0 ? item.duration * 1000 : 0,
+                  previewUrl: streamUrl,
+                  downloadUrl: `${streamUrl}&download=1`,
+                  artworkUrl: typeof item.thumbnail === 'string' ? item.thumbnail : undefined,
+                  isPreview: false,
+                  pipedVideoId: videoId,
+                  sourceType: 'piped' as const,
+                  fileExtension: 'm4a',
+                };
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+              .slice(0, 24);
+
+            res.json({
+              tracks,
+              sourceLabel: 'Piped Full Audio',
+              instance: baseUrl,
+            });
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'unreachable';
+            errors.push(`${new URL(baseUrl).hostname}: ${msg}`);
+          }
+        }
+
+        res.status(502).json({
+          error: `Piped song search failed (${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}). Try switching instances in Settings.`,
+        });
+        return;
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid Piped configuration.',
         });
         return;
       }

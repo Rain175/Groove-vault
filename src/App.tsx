@@ -106,8 +106,11 @@ export default function App() {
   }, []);
 
   const activeSourceLabel = useMemo(() => {
+    if (settings.apiSource === 'piped') {
+      return 'Piped Full Audio';
+    }
     if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
-      return 'Kadhan Rocks Custom API';
+      return 'Custom API';
     }
     return 'Open Music Catalog';
   }, [settings.apiSource, settings.customApiBaseUrl]);
@@ -176,7 +179,9 @@ export default function App() {
 
       try {
         const params = new URLSearchParams();
-        if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
+        if (settings.apiSource === 'piped') {
+          params.set('mode', 'piped');
+        } else if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
           params.set('customBase', settings.customApiBaseUrl.trim());
         }
         const qs = params.toString();
@@ -637,6 +642,7 @@ export default function App() {
 
       <AudioPlayer
         nowPlaying={nowPlaying}
+        settings={settings}
         onPrev={handlePrevTrack}
         onNext={handleNextTrack}
         onClose={() => setNowPlaying(null)}

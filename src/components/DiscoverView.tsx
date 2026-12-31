@@ -279,6 +279,11 @@ export function DiscoverView({
                     <span aria-hidden="true">·</span>
                     <span className="text-[#D99B26]">30s previews</span>
                   </>
+                ) : settings.apiSource === 'piped' ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#4ADE80]">Full songs via Piped</span>
+                  </>
                 ) : null}
               </p>
             </div>
@@ -499,7 +504,7 @@ export function DiscoverView({
                                 <button
                                   type="button"
                                   onClick={() => onPlayTrack(track, album, albumQueue, tIdx)}
-                                  disabled={!track.previewUrl && !track.downloadUrl}
+                                  disabled={settings.apiSource !== 'piped' && !track.previewUrl && !track.downloadUrl}
                                   aria-label={`Play ${track.title}`}
                                   className="shrink-0 rounded p-1 text-[#9CA3AF] transition-colors hover:text-[#D99B26] disabled:opacity-25 focus-visible:outline-2 focus-visible:outline-[#D99B26]"
                                 >
@@ -517,7 +522,7 @@ export function DiscoverView({
                                       mixKey: `disc-${track.id}-${Date.now()}`,
                                     })
                                   }
-                                  disabled={!track.previewUrl && !track.downloadUrl}
+                                  disabled={settings.apiSource !== 'piped' && !track.previewUrl && !track.downloadUrl}
                                   aria-label={`Add ${track.title} to Playlist Mixer`}
                                   title="Add to Playlist Mixer"
                                   className="shrink-0 rounded p-1 text-[#6B7280] transition-colors hover:text-[#D99B26] disabled:opacity-25 focus-visible:outline-2 focus-visible:outline-[#D99B26]"
@@ -560,7 +565,11 @@ export function DiscoverView({
         <div className="relative z-10 max-w-2xl px-6 py-10 sm:px-10 sm:py-14">
           <p className="text-xs font-medium text-[#D99B26]">
             {activeSourceLabel}
-            {settings.apiSource === 'open-catalog' ? ' · Ready to scrape' : ''}
+            {settings.apiSource === 'piped'
+              ? ' · Full streams & downloads'
+              : settings.apiSource === 'open-catalog'
+                ? ' · 30s previews'
+                : ''}
           </p>
           <h1 className="mt-2 font-display text-3xl font-bold tracking-tight text-[#F3F4F6] sm:text-[42px] sm:leading-[1.12]">
             Archive complete artist discographies
@@ -613,17 +622,30 @@ export function DiscoverView({
       </section>
 
       {/* API Source Note (clean, honest, understated) */}
-      {settings.apiSource === 'open-catalog' ? (
+      {settings.apiSource === 'piped' ? (
         <div className="flex flex-col justify-between gap-3 border-b border-white/8 pb-5 sm:flex-row sm:items-center">
           <p className="text-xs leading-relaxed text-[#9CA3AF]">
-            The Open Music Catalog provides album artwork, full tracklists, and 30-second audio previews (not full songs). Connect a custom Kadhan Rocks API endpoint for full-length downloads, or upload your own .m4a/.mp3 files inside Playlist Mixer.
+            Using Open Music Catalog metadata paired with <span className="text-[#E5E7EB]">Piped API</span> for full-length song streaming and ZIP downloads (instance: <span className="font-mono text-[#D1D5DB]">{settings.pipedInstanceUrl}</span>).
           </p>
           <button
             type="button"
             onClick={onOpenSettings}
             className="self-start whitespace-nowrap shrink-0 text-xs font-semibold text-[#D99B26] transition-colors hover:text-[#E5AC3D] sm:self-auto"
           >
-            Configure Kadhan Rocks API
+            Manage Piped Instance
+          </button>
+        </div>
+      ) : settings.apiSource === 'open-catalog' ? (
+        <div className="flex flex-col justify-between gap-3 border-b border-white/8 pb-5 sm:flex-row sm:items-center">
+          <p className="text-xs leading-relaxed text-[#9CA3AF]">
+            The Open Music Catalog provides album artwork, full tracklists, and 30-second audio previews (not full songs). Switch to Piped Full Audio or connect a custom API in Settings for full-length downloads.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="self-start whitespace-nowrap shrink-0 text-xs font-semibold text-[#D99B26] transition-colors hover:text-[#E5AC3D] sm:self-auto"
+          >
+            Switch to Piped API
           </button>
         </div>
       ) : null}

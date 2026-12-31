@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Loader2,
   Pause,
   Play,
   SkipBack,
@@ -8,7 +9,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { NowPlayingTrack } from '../types/music';
+import type { AppSettings, NowPlayingTrack } from '../types/music';
 import { formatDuration } from '../utils/archive';
 import { getMixerAudioBlob } from '../utils/storage';
 import { extractFileFromSavedArchive } from '../utils/zipDownloader';
@@ -16,12 +17,13 @@ import { AlbumCover } from './AlbumCover';
 
 interface AudioPlayerProps {
   nowPlaying: NowPlayingTrack | null;
+  settings: AppSettings;
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
 }
 
-export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayerProps) {
+export function AudioPlayer({ nowPlaying, settings, onPrev, onNext, onClose }: AudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const blobUrlRef = useRef<string | null>(null);
   const [resolvedUrl, setResolvedUrl] = useState<string>('');
@@ -32,12 +34,17 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
   const [muted, setMuted] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingTrack, setLoadingTrack] = useState(false);
+  const [streamLabel, setStreamLabel] = useState<string>('');
+  const [previewFallbackUrl, setPreviewFallbackUrl] = useState<string>('');
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setLoadError(null);
     setCurrentTime(0);
     setDuration(0);
+    setStreamLabel('');
+    setPreviewFallbackUrl('');
 
     if (blobUrlRef.current) {
       URL.revokeObjectURL(blobUrlRef.current);
@@ -59,12 +66,18 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
             const objectUrl = URL.createObjectURL(localBlob);
             blobUrlRef.current = objectUrl;
             setResolvedUrl(objectUrl);
+            setStreamLabel('Local File');
             setLoadingTrack(false);
             return;
           }
         }
         if (nowPlaying.source === 'local-zip' && nowPlaying.archiveId && nowPlaying.track.zipPath) {
-          const mime = nowPlaying.track.fileExtension === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+          const mime =
+            nowPlaying.track.fileExtension === 'mp3'
+              ? 'audio/mpeg'
+              : nowPlaying.track.fileExtension === 'webm'
+                ? 'audio/webm'
+                : 'audio/mp4';
           const extracted = await extractFileFromSavedArchive(
             nowPlaying.archiveId,
             nowPlaying.track.zipPath,
@@ -73,14 +86,90 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
           if (active && extracted) {
             blobUrlRef.current = extracted;
             setResolvedUrl(extracted);
+            setStreamLabel(
+              nowPlaying.track.isPreview
+                ? 'Local ZIP (30s Preview)'
+                : nowPlaying.track.sourceType === 'piped'
+                  ? 'Local ZIP (Full)'
+                  : 'Local ZIP',
+            );
             setLoadingTrack(false);
             return;
           }
         }
+
+        const directPreview =
+          nowPlaying.track.previewUrl && !nowPlaying.track.previewUrl.startsWith('/api/piped/')
+            ? nowPlaying.track.previewUrl
+            : '';
+
+        const shouldUsePiped =
+          Boolean(nowPlaying.track.pipedVideoId) || settings.apiSource === 'piped';
+
+        if (shouldUsePiped) {
+          setStreamLabel('Resolving via Piped...');
+          const params = new URLSearchParams();
+          if (nowPlaying.track.pipedVideoId) {
+            params.set('videoId', nowPlaying.track.pipedVideoId);
+          } else {
+            params.set('artist', nowPlaying.track.artistName || nowPlaying.album.artistName || '');
+            params.set('title', nowPlaying.track.title);
+            if (nowPlaying.track.durationMs > 0) {
+              params.set('durationMs', String(Math.round(nowPlaying.track.durationMs)));
+            }
+          }
+          if (settings.pipedInstanceUrl.trim()) {
+            params.set('instance', settings.pipedInstanceUrl.trim());
+          }
+          params.set('failover', settings.pipedAutoFailover ? '1' : '0');
+
+          try {
+            const res = await fetch(`/api/piped/resolve?${params.toString()}`, {
+              signal: controller.signal,
+            });
+            const data = (await res.json()) as {
+              ok?: boolean;
+              proxyUrl?: string;
+              quality?: string;
+              videoId?: string;
+              error?: string;
+            };
+            if (!res.ok || !data.proxyUrl) {
+              throw new Error(data.error || `Piped resolve failed (${res.status}).`);
+            }
+            if (active) {
+              setPreviewFallbackUrl(settings.pipedFallbackToPreview ? directPreview : '');
+              setResolvedUrl(data.proxyUrl);
+              setStreamLabel(
+                data.quality ? `Full Audio · ${data.quality} (Piped)` : 'Full Audio (Piped)',
+              );
+            }
+            return;
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            if (active) {
+              if (settings.pipedFallbackToPreview && directPreview) {
+                setResolvedUrl(directPreview);
+                setStreamLabel('30s Preview (Piped unavailable)');
+              } else {
+                setResolvedUrl('');
+                setStreamLabel('Piped unavailable');
+                setLoadError(
+                  err instanceof Error
+                    ? err.message
+                    : 'Could not load full audio via Piped. Try another instance in Settings.',
+                );
+              }
+            }
+            return;
+          }
+        }
+
         const fallbackUrl = nowPlaying.track.previewUrl || nowPlaying.track.downloadUrl || '';
         if (active) {
           if (fallbackUrl) {
             setResolvedUrl(fallbackUrl);
+            setStreamLabel(nowPlaying.track.isPreview ? '30s Preview' : 'Audio Stream');
           } else {
             setResolvedUrl('');
             setLoadError('No audio stream available for this track.');
@@ -99,8 +188,15 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
 
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [nowPlaying]);
+  }, [
+    nowPlaying,
+    settings.apiSource,
+    settings.pipedInstanceUrl,
+    settings.pipedAutoFailover,
+    settings.pipedFallbackToPreview,
+  ]);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -170,6 +266,12 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
           else setIsPlaying(false);
         }}
         onError={() => {
+          if (previewFallbackUrl && resolvedUrl !== previewFallbackUrl) {
+            setResolvedUrl(previewFallbackUrl);
+            setPreviewFallbackUrl('');
+            setStreamLabel('30s Preview (Piped unavailable)');
+            return;
+          }
           setIsPlaying(false);
           setLoadError('Playback unavailable for this audio source.');
         }}
@@ -189,15 +291,16 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
             <p className="truncate text-xs text-[#9CA3AF]">
               {nowPlaying.track.artistName}
               <span aria-hidden="true"> · </span>
-              {nowPlaying.track.localBlobId
-                ? 'Local File'
-                : nowPlaying.source === 'local-zip'
-                  ? nowPlaying.track.isPreview
-                    ? 'Local ZIP (30s Preview)'
-                    : 'Local ZIP'
-                  : nowPlaying.track.isPreview
-                    ? '30s Preview'
-                    : 'Audio Stream'}
+              {streamLabel ||
+                (nowPlaying.track.localBlobId
+                  ? 'Local File'
+                  : nowPlaying.source === 'local-zip'
+                    ? nowPlaying.track.isPreview
+                      ? 'Local ZIP (30s Preview)'
+                      : 'Local ZIP'
+                    : nowPlaying.track.isPreview
+                      ? '30s Preview'
+                      : 'Audio Stream')}
             </p>
           </div>
         </div>
@@ -220,7 +323,13 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
               aria-label={isPlaying ? 'Pause' : 'Play'}
               className="flex h-9 w-9 items-center justify-center rounded-full bg-[#D99B26] text-[#0B0C0E] transition-colors hover:bg-[#E5AC3D] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D99B26]"
             >
-              {isPlaying ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 translate-x-[1px] fill-current" />}
+              {loadingTrack ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isPlaying ? (
+                <Pause className="h-4 w-4 fill-current" />
+              ) : (
+                <Play className="h-4 w-4 translate-x-[1px] fill-current" />
+              )}
             </button>
             <button
               type="button"
@@ -251,7 +360,11 @@ export function AudioPlayer({ nowPlaying, onPrev, onNext, onClose }: AudioPlayer
               {formatDuration(effectiveDuration * 1000)}
             </span>
           </div>
-          {loadError ? <span className="text-[11px] text-[#F87171]">{loadError}</span> : null}
+          {loadError ? (
+            <span className="max-w-md truncate text-[11px] text-[#F87171]" title={loadError}>
+              {loadError}
+            </span>
+          ) : null}
         </div>
 
         <div className="flex flex-1 items-center justify-end gap-2">

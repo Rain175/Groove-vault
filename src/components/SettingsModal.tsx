@@ -1,7 +1,13 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Loader2, Trash2, X, AlertCircle } from 'lucide-react';
-import type { AppSettings, CompressionLevel, FolderTemplate } from '../types/music';
+import type {
+  AppSettings,
+  CompressionLevel,
+  FolderTemplate,
+  PipedInstanceInfo,
+} from '../types/music';
 import { formatBytes, validateCustomApiUrl } from '../utils/archive';
+import { DEFAULT_PIPED_INSTANCES } from '../utils/piped';
 import { estimateStorageUsage } from '../utils/storage';
 
 interface SettingsModalProps {
@@ -31,6 +37,7 @@ export function SettingsModal({
     usedBytes: 0,
     quotaBytes: 0,
   });
+  const [pipedInstances, setPipedInstances] = useState<PipedInstanceInfo[]>(DEFAULT_PIPED_INSTANCES);
 
   useEffect(() => {
     if (!open) return;
@@ -38,6 +45,16 @@ export function SettingsModal({
     setUrlError(null);
     setTestResult(null);
     void estimateStorageUsage().then(setStorageEst);
+    void fetch('/api/piped/instances')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { instances?: PipedInstanceInfo[] } | null) => {
+        if (data?.instances && data.instances.length > 0) {
+          setPipedInstances(data.instances);
+        }
+      })
+      .catch(() => {
+        // Keep built-in default instance list
+      });
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -50,7 +67,9 @@ export function SettingsModal({
 
   const handleTestEndpoint = async () => {
     setTestResult(null);
-    const check = validateCustomApiUrl(draft.customApiBaseUrl);
+    const targetUrl =
+      draft.apiSource === 'piped' ? draft.pipedInstanceUrl : draft.customApiBaseUrl;
+    const check = validateCustomApiUrl(targetUrl);
     if (!check.valid || !check.normalized) {
       setUrlError(check.error || 'Enter a valid URL.');
       return;
@@ -58,7 +77,8 @@ export function SettingsModal({
     setUrlError(null);
     setTesting(true);
     try {
-      const res = await fetch('/api/test-endpoint', {
+      const endpoint = draft.apiSource === 'piped' ? '/api/piped/test' : '/api/test-endpoint';
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ baseUrl: check.normalized }),
@@ -77,7 +97,14 @@ export function SettingsModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (draft.apiSource === 'kadhan-custom') {
+    if (draft.apiSource === 'piped') {
+      const check = validateCustomApiUrl(draft.pipedInstanceUrl);
+      if (!check.valid || !check.normalized) {
+        setUrlError(check.error || 'Enter a valid Piped API instance URL.');
+        return;
+      }
+      onSave({ ...draft, pipedInstanceUrl: check.normalized });
+    } else if (draft.apiSource === 'kadhan-custom') {
       const check = validateCustomApiUrl(draft.customApiBaseUrl);
       if (!check.valid || !check.normalized) {
         setUrlError(check.error || 'Enter a valid Kadhan Rocks API URL.');
@@ -120,8 +147,27 @@ export function SettingsModal({
         <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
           {/* API Source */}
           <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-[#F3F4F6]">Discography API Source</h3>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <h3 className="text-sm font-semibold text-[#F3F4F6]">Audio &amp; Discography Source</h3>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft((d) => ({ ...d, apiSource: 'piped' }));
+                  setUrlError(null);
+                  setTestResult(null);
+                }}
+                className={`rounded-lg border p-3 text-left transition-colors ${
+                  draft.apiSource === 'piped'
+                    ? 'border-[#D99B26] bg-[#D99B26]/10'
+                    : 'border-white/10 bg-[#101215] hover:border-white/20'
+                }`}
+              >
+                <p className="text-sm font-semibold text-[#F3F4F6]">Piped Full Audio</p>
+                <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                  Full-song streams &amp; ZIP downloads
+                </p>
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -137,27 +183,137 @@ export function SettingsModal({
               >
                 <p className="text-sm font-semibold text-[#F3F4F6]">Open Music Catalog</p>
                 <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                  Live search, artwork &amp; 30s previews only
+                  Artwork &amp; 30s previews only
                 </p>
               </button>
 
               <button
                 type="button"
-                onClick={() => setDraft((d) => ({ ...d, apiSource: 'kadhan-custom' }))}
+                onClick={() => {
+                  setDraft((d) => ({ ...d, apiSource: 'kadhan-custom' }));
+                  setUrlError(null);
+                  setTestResult(null);
+                }}
                 className={`rounded-lg border p-3 text-left transition-colors ${
                   draft.apiSource === 'kadhan-custom'
                     ? 'border-[#D99B26] bg-[#D99B26]/10'
                     : 'border-white/10 bg-[#101215] hover:border-white/20'
                 }`}
               >
-                <p className="text-sm font-semibold text-[#F3F4F6]">Kadhan Rocks Custom API</p>
+                <p className="text-sm font-semibold text-[#F3F4F6]">Custom API</p>
                 <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                  Connect your own API base URL
+                  Your own REST API base URL
                 </p>
               </button>
             </div>
 
-            {draft.apiSource === 'kadhan-custom' ? (
+            {draft.apiSource === 'piped' ? (
+              <div className="space-y-3 pt-1">
+                <div className="space-y-1.5">
+                  <label htmlFor="piped-preset-select" className="block text-xs font-medium text-[#D1D5DB]">
+                    Public Piped instance preset
+                  </label>
+                  <select
+                    id="piped-preset-select"
+                    value={
+                      pipedInstances.some((i) => i.apiUrl === draft.pipedInstanceUrl)
+                        ? draft.pipedInstanceUrl
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val !== '__custom__') {
+                        setDraft((d) => ({ ...d, pipedInstanceUrl: val }));
+                        setUrlError(null);
+                        setTestResult(null);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] focus:border-[#D99B26] focus:outline-none"
+                  >
+                    {pipedInstances.map((inst) => (
+                      <option key={inst.apiUrl} value={inst.apiUrl}>
+                        {inst.name} — {inst.apiUrl}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom self-hosted Piped URL</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="piped-api-url" className="block text-xs font-medium text-[#D1D5DB]">
+                    Piped API base URL
+                  </label>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      id="piped-api-url"
+                      type="url"
+                      value={draft.pipedInstanceUrl}
+                      onChange={(e) => {
+                        setDraft((d) => ({ ...d, pipedInstanceUrl: e.target.value }));
+                        setUrlError(null);
+                        setTestResult(null);
+                      }}
+                      placeholder="https://pipedapi.kavin.rocks"
+                      className="flex-1 rounded-lg border border-white/12 bg-[#101215] px-3 py-2 text-sm text-[#F3F4F6] placeholder-[#6B7280] focus:border-[#D99B26] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleTestEndpoint}
+                      disabled={testing}
+                      className="inline-flex h-10 whitespace-nowrap items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#101215] px-3.5 text-xs font-medium text-[#E5E7EB] hover:bg-white/5 disabled:opacity-50"
+                    >
+                      {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      <span>Test Instance</span>
+                    </button>
+                  </div>
+                </div>
+
+                {urlError ? <p className="text-xs text-[#F87171]">{urlError}</p> : null}
+                {testResult ? (
+                  <p
+                    className={`flex items-center gap-1.5 text-xs ${
+                      testResult.ok ? 'text-[#4ADE80]' : 'text-[#F87171]'
+                    }`}
+                  >
+                    {testResult.ok ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{testResult.message}</span>
+                  </p>
+                ) : null}
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-white/8 bg-[#101215] px-3 py-2 text-xs text-[#E5E7EB]">
+                    <input
+                      type="checkbox"
+                      checked={draft.pipedAutoFailover}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, pipedAutoFailover: e.target.checked }))
+                      }
+                      className="h-4 w-4 rounded border-white/20 bg-transparent accent-[#D99B26]"
+                    />
+                    <span>Auto-failover across public instances</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-white/8 bg-[#101215] px-3 py-2 text-xs text-[#E5E7EB]">
+                    <input
+                      type="checkbox"
+                      checked={draft.pipedFallbackToPreview}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, pipedFallbackToPreview: e.target.checked }))
+                      }
+                      className="h-4 w-4 rounded border-white/20 bg-transparent accent-[#D99B26]"
+                    />
+                    <span>Fall back to 30s preview if Piped fails</span>
+                  </label>
+                </div>
+
+                <p className="text-xs leading-relaxed text-[#6B7280]">
+                  Discography metadata and artwork come from the Open Music Catalog, while full-length audio streams and ZIP downloads are resolved via your Piped API instance (preferring M4A for embedded cover art &amp; iTunes tags). Public Piped instances occasionally rate-limit or go offline—use Test Instance or paste a self-hosted instance URL if needed.
+                </p>
+              </div>
+            ) : draft.apiSource === 'kadhan-custom' ? (
               <div className="space-y-2 pt-1">
                 <label htmlFor="custom-api-url" className="block text-xs font-medium text-[#D1D5DB]">
                   Base URL (expects /search, /search/tracks &amp; /artist/:id/discography)
@@ -205,7 +361,7 @@ export function SettingsModal({
               </div>
             ) : (
               <p className="text-xs leading-relaxed text-[#6B7280]">
-                The built-in Open Music Catalog only supplies 30-second previews (not full songs). Connect your own full-track API above or upload your own .m4a/.mp3 files in Playlist Mixer.
+                The built-in Open Music Catalog only supplies 30-second previews (not full songs). Switch to Piped Full Audio above, connect your own API, or upload your own .m4a/.mp3 files in Playlist Mixer.
               </p>
             )}
           </section>

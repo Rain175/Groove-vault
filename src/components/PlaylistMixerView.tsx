@@ -143,7 +143,13 @@ export function PlaylistMixerView({
     setHasSearchedSongs(true);
     try {
       const params = new URLSearchParams({ q: term });
-      if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
+      if (settings.apiSource === 'piped') {
+        params.set('mode', 'piped');
+        if (settings.pipedInstanceUrl.trim()) {
+          params.set('instance', settings.pipedInstanceUrl.trim());
+        }
+        params.set('failover', settings.pipedAutoFailover ? '1' : '0');
+      } else if (settings.apiSource === 'kadhan-custom' && settings.customApiBaseUrl.trim()) {
         params.set('customBase', settings.customApiBaseUrl.trim());
       }
       const res = await fetch(`/api/search-tracks?${params.toString()}`);
@@ -705,9 +711,13 @@ export function PlaylistMixerView({
                   ))}
                 </div>
 
-                {settings.apiSource === 'open-catalog' ? (
+                {settings.apiSource === 'piped' ? (
                   <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
-                    Search results from the Open Music Catalog are <span className="text-[#D99B26]">30-second previews</span>. For full songs, use <strong className="font-medium text-[#E5E7EB]">Upload Full Tracks</strong> or connect a custom API in Settings.
+                    Searching <span className="text-[#4ADE80]">full-length tracks via Piped API</span>. Added songs stream and download in full (preferring M4A for iTunes metadata &amp; cover art).
+                  </p>
+                ) : settings.apiSource === 'open-catalog' ? (
+                  <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
+                    Search results from the Open Music Catalog are <span className="text-[#D99B26]">30-second previews</span>. Switch to <strong className="font-medium text-[#E5E7EB]">Piped Full Audio</strong> in Settings or use <strong className="font-medium text-[#E5E7EB]">Upload Full Tracks</strong>.
                   </p>
                 ) : null}
 
